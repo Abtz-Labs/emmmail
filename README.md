@@ -373,8 +373,9 @@ Config is via environment variables read at startup.
 | `EMMMAIL_ALLOWED_DOMAINS` | (empty) | Comma-separated email domains allowed to sign in; empty = any |
 | `EMMMAIL_IMAP_PORT` | `993` | Default IMAP port |
 | `EMMMAIL_SMTP_PORT` | `587` | Default SMTP port |
-| `EMMMAIL_IMAP_ENCRYPTION` | `ssl` | Default IMAP transport (`ssl` or `tls`) |
-| `EMMMAIL_SMTP_ENCRYPTION` | `tls` | Default SMTP transport (`tls`) |
+| `EMMMAIL_IMAP_ENCRYPTION` | `ssl` | Default IMAP transport (`ssl` or `tls`; anything else falls back to `ssl`) |
+| `EMMMAIL_SMTP_ENCRYPTION` | `tls` | Default SMTP transport (`tls` = required STARTTLS, or `ssl` = implicit TLS; anything else falls back to `tls`) |
+| `EMMMAIL_ALLOW_PLAINTEXT` | (empty) | Set `1` to allow plaintext IMAP (`notls`) for a trusted LAN server; off by default, and never applies to SMTP |
 | `EMMMAIL_VERIFY_CERT` | `1` | Set `0` to skip TLS certificate verification |
 | `EMMMAIL_CAFILE` | (system) | Path to a CA bundle for SMTP TLS verification |
 | `EMMMAIL_ENCRYPTION_KEY` | dev default | Secret used to encrypt the session password |
