@@ -370,6 +370,10 @@ assert_eq(60, rate_limit_sleep_seconds(10), 'capped at 60s for many failures');
 // ------------------------------------------------- resolve_mail_config ---+
 group('resolve_mail_config()');
 
+// Custom/domain-derived hosts are SSRF-checked (group below); a fake resolver
+// keeps these hermetic instead of doing real DNS for example.org.
+$publicResolver = fn(string $host): array => ['93.184.216.34'];
+
 $cfg = resolve_mail_config(['preset' => 'gmail'], 'x@gmail.com');
 assert_eq('imap.gmail.com', $cfg['imap']['server'], 'gmail preset -> imap server');
 assert_eq(993, $cfg['imap']['port'], 'gmail preset -> imap port');
@@ -380,22 +384,116 @@ assert_eq('tls', $cfg['smtp']['enc'], 'gmail preset -> smtp encryption');
 
 $cfg = resolve_mail_config(['preset' => 'custom',
     'imap_server' => 'imap.example.org', 'imap_port' => '143', 'imap_enc' => 'tls',
-    'smtp_server' => 'smtp.example.org', 'smtp_port' => '2525', 'smtp_enc' => 'tls'], 'me@example.org');
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '465', 'smtp_enc' => 'tls'], 'me@example.org', $publicResolver);
 assert_eq('imap.example.org', $cfg['imap']['server'], 'custom imap server');
 assert_eq(143, $cfg['imap']['port'], 'custom imap port');
 assert_eq('tls', $cfg['imap']['enc'], 'custom imap encryption');
 assert_eq('smtp.example.org', $cfg['smtp']['server'], 'custom smtp server');
-assert_eq(2525, $cfg['smtp']['port'], 'custom smtp port');
+assert_eq(465, $cfg['smtp']['port'], 'custom smtp port');
+assert_eq('', $cfg['error'], 'a public custom config on standard ports is accepted');
 
-$cfg = resolve_mail_config([], 'me@example.org');
+$cfg = resolve_mail_config([], 'me@example.org', $publicResolver);
 assert_eq('example.org', $cfg['imap']['server'], 'blank config -> domain imap server');
 assert_eq('example.org', $cfg['smtp']['server'], 'blank config -> domain smtp server');
 
-$cfg = resolve_mail_config(['preset' => 'bogus'], 'me@example.org');
+$cfg = resolve_mail_config(['preset' => 'bogus'], 'me@example.org', $publicResolver);
 assert_eq('example.org', $cfg['imap']['server'], 'unknown preset -> falls back to domain');
 
-$cfg = resolve_mail_config(['preset' => 'custom', 'imap_server' => 'imap.x.com'], 'me@example.org');
+$cfg = resolve_mail_config(['preset' => 'custom', 'imap_server' => 'imap.x.com'], 'me@example.org', $publicResolver);
 assert_true($cfg['smtp']['server'] !== '', 'custom imap-only still resolves smtp fallback');
+
+// ------------------------------------------------------ SSRF guard ------+
+group('SSRF guard: custom mail hosts must be public, on standard ports');
+
+// Before authentication the custom fields (and the domain-derived fallback)
+// named any host:port, and the login error echoed host/errno/banner back:
+// an internal port scan with an oracle. Now only public addresses on
+// standard mail ports may be connected to, unless the operator opts into
+// private hosts for a LAN server. Presets and the server lock are
+// operator-chosen and exempt.
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS');
+foreach (['93.184.216.34', '8.8.8.8', '1.1.1.1', '172.15.0.1', '172.32.0.1',
+          '100.128.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8'] as $ip) {
+    assert_true(ip_is_public($ip), "$ip is public");
+}
+foreach (['127.0.0.1', '127.5.0.1', '10.0.0.5', '172.16.0.1', '172.31.255.255',
+          '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+          '192.0.2.1', '198.51.100.1', '203.0.113.1', '198.18.0.1',
+          '224.0.0.1', '240.0.0.1', '255.255.255.255',
+          '::1', '::', 'fe80::1', 'fc00::1', 'fd12::1', 'ff02::1',
+          '2001:db8::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
+          '64:ff9b::a9fe:a9fe', 'not-an-ip', ''] as $ip) {
+    assert_false(ip_is_public($ip), ($ip === '' ? '(empty)' : $ip) . ' is not public');
+}
+
+assert_false(mail_host_is_public('127.0.0.1'), 'a loopback literal is refused');
+assert_false(mail_host_is_public('[::1]'), 'a bracketed loopback literal is refused');
+assert_false(mail_host_is_public('localhost'), 'localhost is refused');
+assert_false(mail_host_is_public('mail.localhost'), 'a .localhost name is refused');
+assert_true(mail_host_is_public('8.8.8.8'), 'a public literal is allowed');
+assert_true(mail_host_is_public('imap.example.org', $publicResolver), 'a name resolving public is allowed');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => ['93.184.216.34', '10.0.0.1']),
+    'one private answer among public ones refuses the name');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => ['fd00::1']),
+    'a private AAAA answer refuses the name');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => []),
+    'an unresolvable name fails closed');
+
+$custom = fn(array $over): array => resolve_mail_config(array_merge([
+    'preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_port' => '993',
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '587',
+], $over), 'me@example.org', $publicResolver);
+assert_eq('', $custom([])['error'], 'public hosts on 993/587 are accepted');
+foreach ([143] as $port) {
+    assert_eq('', $custom(['imap_port' => (string)$port])['error'], "imap port $port is allowed");
+}
+foreach ([465, 25] as $port) {
+    assert_eq('', $custom(['smtp_port' => (string)$port])['error'], "smtp port $port is allowed");
+}
+assert_true($custom(['imap_server' => '127.0.0.1'])['error'] !== '', 'custom imap loopback is refused');
+assert_true($custom(['smtp_server' => '169.254.169.254'])['error'] !== '', 'custom smtp metadata address is refused');
+assert_true($custom(['imap_server' => '192.168.1.10'])['error'] !== '', 'custom imap LAN address is refused by default');
+assert_true($custom(['imap_port' => '22'])['error'] !== '', 'custom imap on a non-mail port is refused');
+assert_true($custom(['smtp_port' => '2525'])['error'] !== '', 'custom smtp on a non-standard port is refused');
+assert_true($custom(['smtp_port' => '0'])['error'] !== '', 'a zero port is refused');
+assert_true(resolve_mail_config([], 'me@evil.example', fn($h) => ['10.0.0.1'])['error'] !== '',
+    'the domain-derived fallback is checked too');
+
+// Operator-chosen hosts are exempt: a preset never resolves through the
+// guard, and the server lock may legitimately point at a LAN server.
+$cfg = resolve_mail_config(['preset' => 'gmail'], 'x@gmail.com', fn($h) => ['127.0.0.1']);
+assert_eq('', $cfg['error'], 'a preset is exempt from the SSRF guard');
+
+// The LAN opt-in lifts both the address and the port restriction.
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1');
+assert_true(mail_private_hosts_allowed(), 'EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1 is the opt-in');
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => '192.168.1.10', 'imap_port' => '1143',
+    'smtp_server' => '192.168.1.10', 'smtp_port' => '2525'], 'me@example.org', $publicResolver);
+assert_eq('', $cfg['error'], 'with the opt-in, a LAN server on non-standard ports is accepted');
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS');
+assert_false(mail_private_hosts_allowed(), 'no opt-in -> public hosts only');
+
+// handle_login(): the guard runs before any connection, the rate limiter
+// runs before resolution, and the unauthenticated user gets one generic
+// error while the detail goes to the log. Source guards: the ordering and
+// the absence of the oracle are the invariants.
+$loginSrc2 = (function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})('handle_login');
+assert_true(strpos($loginSrc2, 'db_count_recent_failures') < strpos($loginSrc2, 'resolve_mail_config('),
+    'the rate limiter runs before mail-config resolution');
+assert_true(strpos($loginSrc2, "\$cfg['error']") !== false
+    && strpos($loginSrc2, "\$cfg['error']") < strpos($loginSrc2, 'new MailImap'),
+    'a refused config never reaches a connection');
+assert_not_contains("Unable to connect to ' . h(\$imapCfg['server'])", $loginSrc2,
+    'the login error no longer echoes the host back');
+assert_not_contains('$errDetail', $loginSrc2, 'no errno/banner detail reaches the login page');
+assert_contains("flash_set('error', \$genericError)", $loginSrc2, 'login failures flash the generic error');
+assert_contains('error_log(', $loginSrc2, 'the detail is kept server-side in the log');
 
 // ------------------------------------------------------- server_lock() ---+
 group('server_lock(): the environment pins the mail server');
@@ -461,6 +559,13 @@ assert_eq('out.x.com', $lk['config']['smtp']['server'] ?? null, 'a per-protocol 
 
 $lockEnv(['EMMMAIL_IMAP_HOST' => '  ', 'EMMMAIL_PROVIDER' => ' ']);
 assert_false(server_lock()['locked'], 'whitespace-only values are unset');
+
+// Operator-chosen, so exempt from the SSRF guard: a locked LAN server is a
+// legitimate deployment, unlike the same address posted in custom fields.
+$lockEnv(['EMMMAIL_IMAP_HOST' => '192.168.1.10', 'EMMMAIL_SMTP_HOST' => '192.168.1.10']);
+$lk = server_lock();
+assert_true($lk['locked'] && $lk['error'] === '', 'a locked LAN host pair is not an error');
+assert_eq('192.168.1.10', $lk['config']['imap']['server'] ?? null, 'the locked LAN imap host is used as-is');
 
 // ---------------------------------------------------- allowed domains ---+
 group('allowed_domains() and email_domain_allowed()');
