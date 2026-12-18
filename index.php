@@ -3826,6 +3826,41 @@ function sync_folder(MailImap $imap, string $email, string $folder, array $opts 
   return $summary;
 }
 
+// Transport encryption allowlists. The encryption value reaches c-client's
+// mailbox spec (IMAP) and decides whether SMTP credentials travel in the
+// clear, so it is never taken raw from the login form, a stored setting, or
+// the environment: anything off the list falls back to the configured
+// default, and a default off the list falls back to ssl/tls. Plaintext IMAP
+// ('notls') is an operator opt-in for a trusted LAN server only. Read at
+// call time, like server_lock(), so the tests can putenv().
+function mail_plaintext_allowed(): bool
+{
+  return getenv('EMMMAIL_ALLOW_PLAINTEXT') === '1';
+}
+
+function normalize_imap_encryption($encryption): string
+{
+  $enc = strtolower(trim((string)$encryption));
+  if ($enc === 'ssl' || $enc === 'tls' || ($enc === 'notls' && mail_plaintext_allowed())) {
+    return $enc;
+  }
+  $default = strtolower(trim(IMAP_ENCRYPTION));
+  if ($default === 'ssl' || $default === 'tls' || ($default === 'notls' && mail_plaintext_allowed())) {
+    return $default;
+  }
+  return 'ssl';
+}
+
+function normalize_smtp_encryption($encryption): string
+{
+  $enc = strtolower(trim((string)$encryption));
+  if ($enc === 'tls' || $enc === 'ssl') {
+    return $enc;
+  }
+  $default = strtolower(trim(SMTP_ENCRYPTION));
+  return ($default === 'tls' || $default === 'ssl') ? $default : 'tls';
+}
+
 // [5] MailImap — IMAP operations ---------------------------------------------
 class MailImap
 {
@@ -3863,7 +3898,11 @@ class MailImap
     }
     fclose($probe);
 
-    $verify = IMAP_VERIFY_CERT ? '' : '/novalidate-cert';
+    // Defense in depth: resolve_mail_config() already allowlists this, but a
+    // stored/session value must never reach the mailbox spec raw either
+    // ('ssl/novalidate-cert' would switch certificate verification off).
+    $encryption = normalize_imap_encryption($encryption);
+    $verify = (IMAP_VERIFY_CERT || $encryption === 'notls') ? '' : '/novalidate-cert';
     $this->serverPrefix = '{' . $server . ':' . $port . '/imap/' . $encryption . $verify . '}';
     if ($mailbox !== '') {
       @imap_errors();
@@ -5069,10 +5108,14 @@ function tls_ssl_options(bool $verify): array
 
 function smtp_connect(string $server, int $port, string $username, string $password, ?string &$err = null, string $encryption = SMTP_ENCRYPTION)
 {
+  // Defense in depth, as in MailImap: only 'tls' (STARTTLS, required below)
+  // or 'ssl' (implicit TLS) may reach the socket, so AUTH never goes out in
+  // the clear because a form or stored value said something else.
+  $encryption = normalize_smtp_encryption($encryption);
   $ctx = stream_context_create(['ssl' => tls_ssl_options(SMTP_VERIFY_CERT)]);
 
   $conn = @stream_socket_client(
-    'tcp://' . $server . ':' . $port,
+    ($encryption === 'ssl' ? 'ssl://' : 'tcp://') . $server . ':' . $port,
     $errno,
     $errstr,
     30,
@@ -5102,8 +5145,14 @@ function smtp_connect(string $server, int $port, string $username, string $passw
 
   $caps = parse_ehlo_capabilities($ehlo);
 
-  // STARTTLS if advertised and using tls encryption.
-  if ($encryption === 'tls' && strpos(strtoupper($ehlo), 'STARTTLS') !== false) {
+  // 'tls' means STARTTLS is required, not opportunistic: a server that does
+  // not advertise it gets no credentials. Fail closed before AUTH.
+  if ($encryption === 'tls') {
+    if (strpos(strtoupper($ehlo), 'STARTTLS') === false) {
+      $err = 'SMTP server does not advertise STARTTLS; refusing to send credentials in plaintext.';
+      fclose($conn);
+      return null;
+    }
     $resp = smtp_send_command($conn, 'STARTTLS');
     if (!smtp_ok($resp)) {
       $err = "STARTTLS failed: " . trim($resp);
@@ -5118,6 +5167,11 @@ function smtp_connect(string $server, int $port, string $username, string $passw
     }
     // Re-EHLO after TLS.
     $ehlo = smtp_send_command($conn, 'EHLO ' . ($_SERVER['SERVER_NAME'] ?? gethostname()));
+    if (!smtp_ok($ehlo)) {
+      $err = "EHLO after STARTTLS failed: " . trim($ehlo);
+      fclose($conn);
+      return null;
+    }
     $caps = parse_ehlo_capabilities($ehlo);
   }
 
@@ -5259,8 +5313,8 @@ function resolve_mail_config(array $post, string $email): array
 {
   $presets = server_presets();
   $cfg = [
-    'imap' => ['server' => '', 'port' => MAIL_IMAP_PORT, 'enc' => IMAP_ENCRYPTION],
-    'smtp' => ['server' => '', 'port' => MAIL_SMTP_PORT, 'enc' => SMTP_ENCRYPTION],
+    'imap' => ['server' => '', 'port' => MAIL_IMAP_PORT, 'enc' => normalize_imap_encryption(IMAP_ENCRYPTION)],
+    'smtp' => ['server' => '', 'port' => MAIL_SMTP_PORT, 'enc' => normalize_smtp_encryption(SMTP_ENCRYPTION)],
   ];
 
   $preset = strtolower(trim($post['preset'] ?? ''));
@@ -5274,12 +5328,12 @@ function resolve_mail_config(array $post, string $email): array
     if ($imapServer !== '') {
       $cfg['imap']['server'] = $imapServer;
       $cfg['imap']['port']   = (int)($post['imap_port'] ?? MAIL_IMAP_PORT);
-      $cfg['imap']['enc']    = ($post['imap_enc'] ?? IMAP_ENCRYPTION) ?: IMAP_ENCRYPTION;
+      $cfg['imap']['enc']    = normalize_imap_encryption($post['imap_enc'] ?? IMAP_ENCRYPTION);
     }
     if ($smtpServer !== '') {
       $cfg['smtp']['server'] = $smtpServer;
       $cfg['smtp']['port']   = (int)($post['smtp_port'] ?? MAIL_SMTP_PORT);
-      $cfg['smtp']['enc']    = ($post['smtp_enc'] ?? SMTP_ENCRYPTION) ?: SMTP_ENCRYPTION;
+      $cfg['smtp']['enc']    = normalize_smtp_encryption($post['smtp_enc'] ?? SMTP_ENCRYPTION);
     }
   }
 
@@ -5329,8 +5383,8 @@ function server_lock(): array
     return $broken;
   }
   return ['locked' => true, 'error' => '', 'config' => [
-    'imap' => ['server' => $imapHost, 'port' => MAIL_IMAP_PORT, 'enc' => IMAP_ENCRYPTION],
-    'smtp' => ['server' => $smtpHost, 'port' => MAIL_SMTP_PORT, 'enc' => SMTP_ENCRYPTION],
+    'imap' => ['server' => $imapHost, 'port' => MAIL_IMAP_PORT, 'enc' => normalize_imap_encryption(IMAP_ENCRYPTION)],
+    'smtp' => ['server' => $smtpHost, 'port' => MAIL_SMTP_PORT, 'enc' => normalize_smtp_encryption(SMTP_ENCRYPTION)],
   ]];
 }
 
@@ -11687,7 +11741,9 @@ function view_login(string $csrf): string
     . '<select name="imap_enc">'
     . '<option value="ssl"'    . (($f('imap_enc') === 'ssl')    ? ' selected' : '') . '>SSL / TLS</option>'
     . '<option value="tls"'    . (($f('imap_enc') === 'tls')    ? ' selected' : '') . '>STARTTLS</option>'
-    . '<option value="notls"'  . (($f('imap_enc') === 'notls')  ? ' selected' : '') . '>None</option>'
+    . (mail_plaintext_allowed()
+      ? '<option value="notls"' . (($f('imap_enc') === 'notls') ? ' selected' : '') . '>None</option>'
+      : '')
     . '</select></div></div>'
     . '<div class="fieldset-title">SMTP (sending)</div>'
     . '<div class="form-group"><label>SMTP server</label>'
@@ -11698,6 +11754,7 @@ function view_login(string $csrf): string
     . '<div class="form-group"><label>Encryption</label>'
     . '<select name="smtp_enc">'
     . '<option value="tls"' . ((($f('smtp_enc') === 'tls') || $f('smtp_enc') === '') ? ' selected' : '') . '>STARTTLS</option>'
+    . '<option value="ssl"' . (($f('smtp_enc') === 'ssl') ? ' selected' : '') . '>SSL / TLS</option>'
     . '</select></div></div>'
     . '</div>';
   $alert = ($lock['error'] !== '') ? '<p class="login-alert" role="alert">' . h($lock['error']) . '</p>' : '';
