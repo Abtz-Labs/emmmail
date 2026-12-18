@@ -343,6 +343,48 @@ assert_eq($pass, session_decrypt($stored), 'decrypt round-trips to original pass
 $tampered = strtr(substr($stored, 0, (int)(strlen($stored) / 2) - 1), ['A' => 'B']) . substr($stored, (int)(strlen($stored) / 2));
 assert_not_contains($pass, session_decrypt($tampered), 'tampered ciphertext does not reveal plaintext');
 
+// No base64-plaintext fallback: without libsodium the password must not be
+// stored recoverably, and a legacy plaintext value must not decrypt back.
+// (Sodium is present here, so the missing-extension branch is pinned by
+// source, the house style for what no harness can remove.)
+assert_eq('', session_decrypt(base64_encode($pass)), 'a base64 plaintext value does not decrypt');
+$fnSrc = function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+};
+assert_not_contains('base64_encode($plain)', $fnSrc('session_encrypt'),
+    'session_encrypt() has no plaintext fallback without sodium');
+assert_contains("function_exists('sodium_crypto_secretbox')", $fnSrc('session_encrypt'),
+    'session_encrypt() checks for sodium before encrypting');
+assert_contains("function_exists('sodium_crypto_secretbox_open')", $fnSrc('session_decrypt'),
+    'session_decrypt() checks for sodium before decrypting');
+
+group('login_session_reset(): nothing pre-auth survives a login');
+
+// A planted or merely stale pre-auth session must not carry into the
+// authenticated one: a queued undo-send would flush as the victim, a
+// forward source or folder map would belong to whoever was here before, and
+// the CSRF secret must rotate with the privilege change.
+$sessionBefore = $_SESSION;
+$_SESSION = [
+    'undo_queue' => ['tok' => ['to' => 'victim@example.com']],
+    'forward_src' => ['uid' => 1, 'folder' => 'INBOX', 'parts' => []],
+    'detected_folder_map' => ['trash' => 'Trash'],
+    'sent_compose_ids' => ['abc'],
+    'flash' => ['error' => 'stale'],
+];
+$oldCsrf = csrf_page_token();
+login_session_reset();
+foreach (['undo_queue', 'forward_src', 'detected_folder_map', 'sent_compose_ids', 'flash'] as $key) {
+    assert_false(isset($_SESSION[$key]), $key . ' does not survive login');
+}
+$newCsrf = csrf_page_token();
+assert_true($newCsrf !== $oldCsrf, 'a fresh CSRF token is minted at login');
+assert_true(csrf_verify($newCsrf), 'the fresh CSRF token verifies');
+assert_false(csrf_verify($oldCsrf), 'the pre-auth CSRF token no longer verifies');
+$_SESSION = $sessionBefore;
+
 // Sanitizer blocks interactive/embedded tags whose text may be reused
 $s = sanitize_html('<form action="https://evil.com"><input name="x"></form><p>hi</p>');
 assert_not_contains('<form', $s, 'form tag stripped');
@@ -511,6 +553,20 @@ assert_true($gateAt < (int)strpos($loginSrc, 'db_count_recent_failures'), 'the g
 assert_true($gateAt < (int)strpos($loginSrc, 'new MailImap'), 'the gate runs before any IMAP connection');
 assert_contains("server_lock()['config'] ?? resolve_mail_config(", $loginSrc,
     'a locked server ignores the posted preset and custom fields');
+// The pre-auth session is cleared (and the id regenerated, CSRF reminted)
+// before any auth field is set, or planted state rides into the login.
+$resetAt = strpos($loginSrc, 'login_session_reset()');
+assert_true($resetAt !== false, 'handle_login() resets the session on success');
+assert_true($resetAt < (int)strpos($loginSrc, "\$_SESSION['logged_in']"),
+    'the reset runs before the auth fields are set');
+// Without libsodium there is nowhere safe to keep the password: refuse the
+// login (outside testing) before the password is sent anywhere.
+$sodiumAt = strpos($loginSrc, "function_exists('sodium_crypto_secretbox')");
+assert_true($sodiumAt !== false, 'handle_login() refuses to log in without sodium');
+assert_true($sodiumAt < (int)strpos($loginSrc, 'new MailImap'),
+    'the sodium check runs before any IMAP connection');
+assert_contains("!defined('EMMMAIL_TESTING')", $loginSrc,
+    'the sodium refusal is skipped only under testing');
 $lockEnv([]);
 
 // ------------------------------------------------------- tls_ssl_options() -+
