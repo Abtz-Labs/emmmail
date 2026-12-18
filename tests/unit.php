@@ -367,6 +367,76 @@ assert_eq(8, rate_limit_sleep_seconds(4), '4 failures -> 8s');
 assert_eq(16, rate_limit_sleep_seconds(5), '5 failures -> 16s');
 assert_eq(60, rate_limit_sleep_seconds(10), 'capped at 60s for many failures');
 
+// ---------------------------------------------------------- client_ip() ---+
+group('client_ip(): forwarding headers need a trusted proxy');
+
+$clientIpServer = $_SERVER;
+$clientIpEnv = function (?string $proxies, array $server): string {
+    if ($proxies === null) {
+        putenv('EMMMAIL_TRUSTED_PROXIES');
+    } else {
+        putenv('EMMMAIL_TRUSTED_PROXIES=' . $proxies);
+    }
+    $_SERVER = $server;
+    return client_ip();
+};
+
+// No trusted proxies configured: the headers are attacker input, ignored.
+assert_eq('203.0.113.7', $clientIpEnv(null, [
+    'REMOTE_ADDR' => '203.0.113.7',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+    'HTTP_CLIENT_IP' => '198.51.100.2',
+]), 'untrusted peer: X-Forwarded-For and Client-IP are ignored');
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '203.0.113.7',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+]), 'peer outside the trusted range: header still ignored');
+assert_eq('0.0.0.0', $clientIpEnv(null, [
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+]), 'no REMOTE_ADDR: header alone never becomes the client IP');
+assert_eq('0.0.0.0', $clientIpEnv(null, ['REMOTE_ADDR' => 'not-an-ip']),
+    'a malformed REMOTE_ADDR falls back to 0.0.0.0');
+
+// Behind a trusted proxy the rightmost untrusted hop is the client: a
+// spoofed entry the client prepended sits left of its real address.
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1, 203.0.113.7',
+]), 'trusted proxy: spoofed left entry ignored, real client wins');
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.0/8, 192.168.0.0/16', [
+    'REMOTE_ADDR' => '10.0.0.2',
+    'HTTP_X_FORWARDED_FOR' => '203.0.113.7, 192.168.1.1, 10.0.0.1',
+]), 'CIDR ranges: trusted hops are walked past right to left');
+assert_eq('10.0.0.9', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '10.0.0.2',
+    'HTTP_X_FORWARDED_FOR' => '10.0.0.9, 10.0.0.1',
+]), 'every hop trusted: the leftmost hop is the client');
+assert_eq('10.0.0.1', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_CLIENT_IP' => '198.51.100.2',
+]), 'Client-IP is never honored, even from a trusted proxy');
+assert_eq('10.0.0.1', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_X_FORWARDED_FOR' => 'garbage, 203.0.113.7',
+]), 'a malformed hop breaks the chain: fall back to the peer');
+assert_eq('2001:db8::7', $clientIpEnv('2001:db8:ffff::/48', [
+    'REMOTE_ADDR' => '2001:db8:ffff::1',
+    'HTTP_X_FORWARDED_FOR' => '2001:db8::7',
+]), 'IPv6 proxy CIDR is honored');
+assert_eq('2001:db8:ffff::1', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '2001:db8:ffff::1',
+    'HTTP_X_FORWARDED_FOR' => '2001:db8::7',
+]), 'an IPv4 trusted range never matches an IPv6 peer');
+assert_false(ip_is_trusted_proxy('10.0.0.1', ['10.0.0.0/33']),
+    'an out-of-range CIDR prefix never matches');
+assert_false(ip_is_trusted_proxy('10.0.0.1', ['nonsense']),
+    'a malformed trusted-proxy entry never matches');
+assert_not_contains('HTTP_CLIENT_IP', (string)file_get_contents(__DIR__ . '/../index.php'),
+    'index.php never reads the Client-IP header');
+
+putenv('EMMMAIL_TRUSTED_PROXIES');
+$_SERVER = $clientIpServer;
+
 // ------------------------------------------------- resolve_mail_config ---+
 group('resolve_mail_config()');
 
@@ -723,6 +793,49 @@ assert_eq(2, db_count_recent_failures('1.2.3.4'), 'counts recent failures for IP
 assert_eq(0, db_count_recent_failures('9.9.9.9'), 'other IP unaffected');
 db_record_login_attempt('1.2.3.4', true);
 assert_eq(2, db_count_recent_failures('1.2.3.4'), 'success not counted as failure');
+
+// Per-account throttle: failures against one address count together even
+// when each arrives from a different IP, normalized for case/whitespace.
+db_record_login_attempt('5.5.5.1', false, 'Victim@Example.com');
+db_record_login_attempt('5.5.5.2', false, ' victim@example.com ');
+db_record_login_attempt('5.5.5.3', false, 'VICTIM@example.com');
+assert_eq(3, db_count_recent_failures_for_email('victim@example.com'),
+    'per-account failures accumulate across IPs');
+assert_eq(3, db_count_recent_failures_for_email(' Victim@Example.COM '),
+    'the account count normalizes case and whitespace');
+assert_eq(0, db_count_recent_failures_for_email('other@example.com'),
+    'another account is unaffected');
+db_record_login_attempt('5.5.5.4', true, 'victim@example.com');
+assert_eq(3, db_count_recent_failures_for_email('victim@example.com'),
+    'a success is not counted as an account failure');
+assert_eq(0, db_count_recent_failures_for_email(''),
+    'attempts recorded without an email form no account bucket');
+assert_true(db_has_column(db_open(), 'login_attempts', 'email'),
+    'login_attempts carries the targeted email (schema v6)');
+$loginIndexes = db_open()->query("SELECT name FROM sqlite_master WHERE type = 'index'")->fetchAll(PDO::FETCH_COLUMN);
+assert_true(in_array('idx_login_email', $loginIndexes, true),
+    'the per-account login index exists');
+
+// A v5 database (login_attempts without email) upgrades in place and keeps
+// its rows; they simply carry no account.
+$v5Path = __DIR__ . '/test_legacy_v5.sqlite';
+@unlink($v5Path);
+$v5 = new PDO('sqlite:' . $v5Path, null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$v5->exec("CREATE TABLE login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL, success INTEGER DEFAULT 0)");
+$v5->exec("INSERT INTO login_attempts (ip, attempted_at, success) VALUES ('1.2.3.4', 1700000000, 0)");
+$v5->exec('PRAGMA user_version = 5');
+db_migrate($v5);
+assert_eq(SCHEMA_VERSION, db_schema_version($v5), 'a v5 database upgrades to the current version');
+assert_true(db_has_column($v5, 'login_attempts', 'email'), 'the upgrade adds the email column');
+assert_eq('', (string)$v5->query('SELECT email FROM login_attempts')->fetchColumn(),
+    'pre-v6 attempts keep their row with no account');
+$v5 = null;
+@unlink($v5Path);
 
 // ------------------------------------------------- schema migrations -------+
 group('Tier 2 — schema migrations');
