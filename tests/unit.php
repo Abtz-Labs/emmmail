@@ -397,6 +397,147 @@ assert_eq('example.org', $cfg['imap']['server'], 'unknown preset -> falls back t
 $cfg = resolve_mail_config(['preset' => 'custom', 'imap_server' => 'imap.x.com'], 'me@example.org');
 assert_true($cfg['smtp']['server'] !== '', 'custom imap-only still resolves smtp fallback');
 
+// ------------------------------------------- transport encryption -------+
+group('transport encryption allowlists fail closed');
+
+// The encryption value used to reach c-client's mailbox spec raw, so a posted
+// 'ssl/novalidate-cert' switched certificate verification off and 'notls'
+// sent the LOGIN in plaintext; on SMTP anything but exact 'tls' plus an
+// advertised STARTTLS fell through to plaintext AUTH. Only allowlisted
+// values survive now; anything else falls back to the secure default.
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+assert_eq('ssl', normalize_imap_encryption('ssl'), 'imap ssl is allowed');
+assert_eq('tls', normalize_imap_encryption(' TLS '), 'imap tls is allowed, case/space-insensitive');
+assert_eq('ssl', normalize_imap_encryption('ssl/novalidate-cert'), 'a novalidate-cert suffix is refused, not interpolated');
+assert_eq('ssl', normalize_imap_encryption('notls'), 'imap plaintext is refused without the operator opt-in');
+assert_eq('ssl', normalize_imap_encryption('bogus'), 'a bogus imap value falls back to the secure default');
+assert_eq('ssl', normalize_imap_encryption(''), 'a blank imap value falls back to the secure default');
+assert_eq('tls', normalize_smtp_encryption('tls'), 'smtp tls (STARTTLS) is allowed');
+assert_eq('ssl', normalize_smtp_encryption('SSL'), 'smtp ssl (implicit TLS) is allowed');
+assert_eq('tls', normalize_smtp_encryption('notls'), 'smtp plaintext is never allowed');
+assert_eq('tls', normalize_smtp_encryption('bogus'), 'a bogus smtp value falls back to the secure default');
+assert_eq('tls', normalize_smtp_encryption(''), 'a blank smtp value falls back to the secure default');
+
+putenv('EMMMAIL_ALLOW_PLAINTEXT=1');
+assert_true(mail_plaintext_allowed(), 'EMMMAIL_ALLOW_PLAINTEXT=1 is the plaintext opt-in');
+assert_eq('notls', normalize_imap_encryption('notls'), 'imap plaintext only with the operator opt-in');
+assert_eq('tls', normalize_smtp_encryption('notls'), 'the opt-in does not open plaintext SMTP');
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+assert_false(mail_plaintext_allowed(), 'no opt-in -> no plaintext');
+
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_port' => '993', 'imap_enc' => 'ssl/novalidate-cert',
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '465', 'smtp_enc' => 'ssl'], 'me@example.org');
+assert_eq('ssl', $cfg['imap']['enc'], 'posted imap_enc cannot smuggle c-client flags');
+assert_eq('ssl', $cfg['smtp']['enc'], 'posted smtp ssl is kept for implicit TLS');
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_enc' => 'notls',
+    'smtp_server' => 'smtp.example.org', 'smtp_enc' => 'notls'], 'me@example.org');
+assert_eq('ssl', $cfg['imap']['enc'], 'posted imap notls falls back without the opt-in');
+assert_eq('tls', $cfg['smtp']['enc'], 'posted smtp notls falls back to STARTTLS');
+
+// The login form must not offer what the server will refuse, and must offer
+// implicit TLS for SMTP now that smtp_connect() speaks it.
+$loginEnc = view_login(str_repeat('0', 64));
+assert_not_contains('<option value="notls"', $loginEnc, 'login: no plaintext IMAP option without the opt-in');
+assert_contains('<option value="ssl"', $loginEnc, 'login: implicit TLS is offered');
+putenv('EMMMAIL_ALLOW_PLAINTEXT=1');
+assert_contains('<option value="notls"', view_login(str_repeat('0', 64)),
+    'login: plaintext IMAP appears only with the opt-in');
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+
+// Defense in depth at the socket, for stored/session values that never went
+// through resolve_mail_config(). Source guards: no harness here can open a
+// real TLS IMAP session, and the ordering is the invariant.
+$ctorSrc = (function (): string {
+    $r = new ReflectionMethod('MailImap', '__construct');
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})();
+assert_true(strpos($ctorSrc, 'normalize_imap_encryption($encryption)') !== false
+    && strpos($ctorSrc, 'normalize_imap_encryption($encryption)') < strpos($ctorSrc, '$this->serverPrefix'),
+    'MailImap normalizes the encryption before it reaches the mailbox spec');
+
+$smtpSrc = (function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})('smtp_connect');
+assert_true(strpos($smtpSrc, 'normalize_smtp_encryption($encryption)') !== false
+    && strpos($smtpSrc, 'normalize_smtp_encryption($encryption)') < strpos($smtpSrc, 'stream_socket_client'),
+    'smtp_connect() normalizes the encryption before connecting');
+assert_contains("'ssl://'", $smtpSrc, "smtp 'ssl' connects with implicit TLS");
+assert_true(strpos($smtpSrc, 'does not advertise STARTTLS') !== false
+    && strpos($smtpSrc, 'does not advertise STARTTLS') < strpos($smtpSrc, 'AUTH PLAIN'),
+    'a missing STARTTLS advertisement refuses before AUTH');
+
+// And on the wire: a stub SMTP server that offers AUTH but no STARTTLS (or
+// refuses the upgrade) must never see credentials, whatever was posted.
+$smtpStubFile = sys_get_temp_dir() . '/emmmail_test_smtp_stub.php';
+file_put_contents($smtpStubFile, <<<'STUB'
+<?php
+[$port, $log, $mode] = [(int)$argv[1], $argv[2], $argv[3]];
+$srv = stream_socket_server("tcp://127.0.0.1:$port", $e, $m);
+if (!$srv) exit(1);
+file_put_contents($log . '.ready', '1');
+$conn = @stream_socket_accept($srv, 10);
+if (!$conn) exit(1);
+stream_set_timeout($conn, 5);
+fwrite($conn, "220 stub.example ESMTP\r\n");
+while (($line = fgets($conn, 515)) !== false) {
+    file_put_contents($log, $line, FILE_APPEND);
+    $cmd = strtoupper(trim($line));
+    if (strpos($cmd, 'EHLO') === 0) {
+        fwrite($conn, $mode === 'refused'
+            ? "250-stub.example\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n"
+            : "250-stub.example\r\n250 AUTH PLAIN LOGIN\r\n");
+    } elseif ($cmd === 'STARTTLS') {
+        fwrite($conn, "454 TLS not available\r\n");
+    } elseif (strpos($cmd, 'AUTH') === 0) {
+        fwrite($conn, "235 Authentication successful\r\n");
+    } elseif ($cmd === 'QUIT') {
+        fwrite($conn, "221 Bye\r\n");
+        break;
+    } else {
+        fwrite($conn, "250 OK\r\n");
+    }
+}
+fclose($conn);
+fclose($srv);
+STUB);
+$smtpStubRun = function (string $mode, string $enc) use ($smtpStubFile): array {
+    $port = 0;
+    for ($p = 14600; $p < 14700; $p++) {
+        $probe = @stream_socket_server("tcp://127.0.0.1:$p", $e, $m);
+        if ($probe) { fclose($probe); $port = $p; break; }
+    }
+    $log = sys_get_temp_dir() . '/emmmail_test_smtp_' . $mode . '_' . $enc . '.log';
+    @unlink($log);
+    @unlink($log . '.ready');
+    $proc = proc_open([PHP_BINARY, $smtpStubFile, (string)$port, $log, $mode],
+        [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    for ($i = 0; $i < 100 && !file_exists($log . '.ready'); $i++) usleep(20000);
+    $err = null;
+    $conn = smtp_connect('127.0.0.1', $port, 'u@example.org', 'secret', $err, $enc);
+    if (is_resource($conn)) fclose($conn);
+    proc_close($proc);
+    $seen = (string)@file_get_contents($log);
+    @unlink($log);
+    @unlink($log . '.ready');
+    return [$conn, (string)$err, $seen];
+};
+[$conn, $err, $seen] = $smtpStubRun('nostarttls', 'tls');
+assert_eq(null, $conn, 'smtp tls without advertised STARTTLS fails closed');
+assert_contains('STARTTLS', $err, 'and says why');
+assert_not_contains('AUTH', $seen, 'no credentials reach a plaintext-only server');
+[$conn, $err, $seen] = $smtpStubRun('nostarttls', 'bogus');
+assert_eq(null, $conn, 'a bogus smtp encryption also fails closed, never plaintext AUTH');
+assert_not_contains('AUTH', $seen, 'no credentials on a bogus encryption value either');
+[$conn, $err, $seen] = $smtpStubRun('refused', 'tls');
+assert_eq(null, $conn, 'a refused STARTTLS upgrade fails closed');
+assert_not_contains('AUTH', $seen, 'no credentials after a refused upgrade');
+@unlink($smtpStubFile);
+
 // ------------------------------------------------------- server_lock() ---+
 group('server_lock(): the environment pins the mail server');
 
