@@ -5774,7 +5774,8 @@ function handle_login(): void
       $bodyKey = body_key_derive($password, $email);
       $_SESSION['body_key']  = $bodyKey === null ? '' : session_encrypt($bodyKey);
       $_SESSION['mail_config'] = $cfg;
-      // Persist the config so the next login can prefill it.
+      // Persist the config for this account. It is never read back into the
+      // pre-auth login form (see view_login()); localStorage is the prefill.
       foreach (
         [
           'imap_server' => $cfg['imap']['server'],
@@ -5794,13 +5795,9 @@ function handle_login(): void
       redirect('?page=inbox');
     }
     db_record_login_attempt($ip, false);
-    $errDetail = trim($imap->lastError);
-    if ($errDetail !== '' && $errDetail !== 'Invalid login or unable to connect.') {
-      $msg = 'Unable to connect to ' . h($imapCfg['server']) . ': ' . h($errDetail);
-    } else {
-      $msg = 'Invalid login or unable to connect.';
-    }
-    flash_set('error', $msg);
+    // One generic message for every failure: the raw IMAP error and the host
+    // it came from are an oracle for probing servers and accounts pre-auth.
+    flash_set('error', 'Invalid login or unable to connect.');
     render_login();
     exit;
   }
@@ -9107,8 +9104,8 @@ function js_inline(): string
     $('.custom-servers').css('display', ($loginPreset.val() === 'custom') ? 'block' : 'none');
     // Overwrite rather than fill-if-blank: a fresh visit renders the ports and
     // the encryption selects as defaults, not blanks, so a blank test would lose
-    // the remembered value. The server only renders custom values after a failed
-    // POST, and that submit has already saved exactly those.
+    // the remembered value. The server renders only defaults (or the fields a
+    // failed POST just submitted); it never prefills from stored settings.
     if (storedServers) {
       for (var sf = 0; sf < serverFields.length; sf++) {
         var $sf = $('[name="' + serverFields[sf] + '"]');
@@ -11628,7 +11625,12 @@ function view_login(string $csrf): string
   $post  = $_POST;
   $email = trim($post['email'] ?? '');
 
-  // Prefill custom server fields from stored settings for a known email.
+  // Never prefill from stored settings before authentication: a failed login
+  // for someone else's address would disclose that account's saved IMAP/SMTP
+  // hosts, ports and encryption (and confirm the account exists here). The
+  // defaults below are the operator's env defaults only; a returning user's
+  // own fields come back from localStorage in the browser (see js_inline()),
+  // and fields the caller just submitted are echoed back as submitted.
   $stored = [
     'imap_server' => '',
     'imap_port' => MAIL_IMAP_PORT,
@@ -11637,21 +11639,9 @@ function view_login(string $csrf): string
     'smtp_port' => MAIL_SMTP_PORT,
     'smtp_enc' => SMTP_ENCRYPTION,
   ];
-  if ($email !== '') {
-    $stored = [
-      'imap_server' => (string)(db_get_setting($email, 'imap_server', '') ?: MAIL_SERVER),
-      'imap_port'   => (int)(db_get_setting($email, 'imap_port', MAIL_IMAP_PORT) ?: MAIL_IMAP_PORT),
-      'imap_enc'    => (string)(db_get_setting($email, 'imap_enc', IMAP_ENCRYPTION) ?: IMAP_ENCRYPTION),
-      'smtp_server' => (string)(db_get_setting($email, 'smtp_server', '') ?: MAIL_SERVER),
-      'smtp_port'   => (int)(db_get_setting($email, 'smtp_port', MAIL_SMTP_PORT) ?: MAIL_SMTP_PORT),
-      'smtp_enc'    => (string)(db_get_setting($email, 'smtp_enc', SMTP_ENCRYPTION) ?: SMTP_ENCRYPTION),
-    ];
-  }
 
   $preset = $post['preset'] ?? '';
-  if ($preset === '' && $stored['imap_server'] !== '') {
-    $preset = 'custom'; // returning user with saved servers -> show custom fields
-  } elseif ($preset === '') {
+  if ($preset === '') {
     $preset = 'migadu'; // default selection
   }
 

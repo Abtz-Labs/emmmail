@@ -380,7 +380,10 @@ Config is via environment variables read at startup.
 | `EMMMAIL_ENCRYPTION_KEY` | dev default | Secret used to encrypt the session password |
 | `EMMMAIL_DEBUG` | `0` | Set `1` to surface PHP errors in the response |
 
-Logins are stored per-provider and reused as prefill for the next login.
+The login form is never prefilled from stored settings before authentication
+(that would disclose a saved account's server config to anyone who types its
+address). A returning browser restores its own last email, preset and custom
+server fields from `localStorage` instead.
 
 ### Locking a deployment
 

@@ -2298,6 +2298,65 @@ assert_true(1 === preg_match('/<input[^>]*id="login-email"[^>]*placeholder="you@
     view_login(str_repeat('0', 64))), 'the email field hints the first allowed domain, normalised');
 $lockEnv([]);
 
+group('view_login() never prefills stored server config before authentication');
+
+// A saved account's IMAP/SMTP config must not come back for a submitted
+// address: that disclosed it to anyone who typed the victim's email into a
+// failed login, and confirmed the account exists here. localStorage in the
+// caller's own browser is the only prefill.
+$victim = 'victim-prefill@example.com';
+foreach ([
+    'imap_server' => 'imap.secret-victim.example',
+    'imap_port' => '1993',
+    'imap_enc' => 'notls',
+    'smtp_server' => 'smtp.secret-victim.example',
+    'smtp_port' => '2525',
+    'smtp_enc' => 'tls',
+] as $k => $v) {
+    db_set_setting($victim, $k, $v);
+}
+$_POST = ['email' => $victim];
+$loginVictim = view_login(str_repeat('0', 64));
+assert_not_contains('secret-victim.example', $loginVictim,
+    'login: stored IMAP/SMTP hosts are not rendered for a submitted email');
+assert_not_contains('value="1993"', $loginVictim, 'login: the stored IMAP port is not rendered');
+assert_not_contains('value="2525"', $loginVictim, 'login: the stored SMTP port is not rendered');
+assert_not_contains('value="custom" selected', $loginVictim,
+    'login: a stored account does not switch the preset to custom');
+// An unknown address renders the same server fields as a known one: no
+// account-existence oracle in the form either.
+$_POST = ['email' => 'nobody-prefill@example.com'];
+$loginUnknown = view_login(str_repeat('0', 64));
+foreach (['imap_server', 'smtp_server'] as $fld) {
+    $pick = function ($html) use ($fld) {
+        return preg_match('/name="' . $fld . '" value="([^"]*)"/', $html, $m) ? $m[1] : null;
+    };
+    assert_eq($pick($loginUnknown), $pick($loginVictim),
+        "login: $fld is identical for a known and an unknown email");
+}
+// Fields the caller just submitted are their own input and still echo back,
+// so a failed custom login can be corrected without retyping.
+$_POST = ['email' => $victim, 'preset' => 'custom',
+    'imap_server' => 'imap.mine.example', 'smtp_server' => 'smtp.mine.example'];
+$loginOwn = view_login(str_repeat('0', 64));
+assert_contains('imap.mine.example', $loginOwn, 'login: a just-submitted IMAP host still echoes back');
+assert_contains('value="custom" selected', $loginOwn, 'login: a just-submitted custom preset stays selected');
+$_POST = [];
+
+$loginSrc = file_get_contents(__DIR__ . '/../index.php');
+$viewLoginBody = substr($loginSrc, (int)strpos($loginSrc, 'function view_login('));
+$viewLoginBody = substr($viewLoginBody, 0, (int)strpos($viewLoginBody, "\n}\n"));
+assert_not_contains('db_get_setting', $viewLoginBody,
+    'view_login() reads no stored settings at all');
+$handleLoginBody = substr($loginSrc, (int)strpos($loginSrc, 'function handle_login('));
+$handleLoginBody = substr($handleLoginBody, 0, (int)strpos($handleLoginBody, "\n}\n"));
+assert_contains("flash_set('error', 'Invalid login or unable to connect.');", $handleLoginBody,
+    'handle_login() answers every failure with the one generic message');
+assert_not_contains('lastError', $handleLoginBody,
+    'handle_login() never shows the raw IMAP error pre-auth');
+assert_not_contains('Unable to connect to', $handleLoginBody,
+    'handle_login() never names the server it probed');
+
 $email = ['subject' => 'Re: hi', 'from' => 'a@x.io', 'to' => 'b@y.io',
     'cc' => '', 'date' => '2026-01-01', 'body_text' => 'hello', 'attachments' => []];
 $read = view_read($email, 7, 'INBOX');
