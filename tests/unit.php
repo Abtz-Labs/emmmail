@@ -1573,11 +1573,24 @@ assert_eq('ok', folder_empty_check('Trash'), 'Trash may be emptied');
 assert_eq('ok', folder_empty_check('Junk'), 'Junk may be emptied');
 assert_eq('ok', folder_empty_check('Spam'), 'Spam may be emptied');
 assert_eq('ok', folder_empty_check('INBOX.Trash'), 'a nested Trash may be emptied');
-// Known gap, deliberately not papered over here: isTrashFolder() matches on the
-// substring 'trash'/'kosz' or an exact name, so a nested 'INBOX.Deleted Items'
-// is not recognised as Trash anywhere in the app -- sidebar order and the delete
-// path included. Widening it belongs with those, not in this gate.
-assert_eq('refused', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is not recognised yet');
+assert_eq('ok', folder_empty_check('INBOX/Trash'), 'a slash-nested Trash may be emptied');
+assert_eq('ok', folder_empty_check('[Gmail]/Trash'), 'a Gmail Trash may be emptied');
+assert_eq('ok', folder_empty_check('inbox.trash'), 'the final segment match is case-insensitive');
+assert_eq('ok', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is an exact final segment');
+assert_eq('ok', folder_empty_check('INBOX.Junk E-mail'), 'a nested Junk E-mail may be emptied');
+// The substring classifiers pass these; the destructive gate must not.
+assert_eq('refused', folder_empty_check('Work/Trash-2024'), 'Trash-2024 is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('Trash-2024'), 'nor a top-level Trash-2024');
+assert_eq('refused', folder_empty_check('NotSpam'), 'NotSpam is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('INBOX.NotJunk'), 'nor a nested NotJunk');
+assert_eq('refused', folder_empty_check('Trash/Work'), 'Trash as a parent segment does not make the child Trash');
+assert_eq('refused', folder_empty_check("Trash\r\nDELETE"), 'an unsafe folder name is refused outright');
+// A mapped Trash/Spam is the resolved one, by exact full name only.
+assert_eq('ok', folder_empty_check('Work/Bin', ['trash' => 'Work/Bin']), 'a mapped Trash may be emptied');
+assert_eq('ok', folder_empty_check('work/bin', ['trash' => 'Work/Bin']), 'the mapped match is case-insensitive');
+assert_eq('refused', folder_empty_check('Other/Bin', ['trash' => 'Work/Bin']),
+    'a mapped name does not bless the same final segment elsewhere');
+assert_eq('ok', folder_empty_check('Bulk', ['spam' => 'Bulk']), 'a mapped Spam may be emptied');
 assert_eq('refused', folder_empty_check('INBOX'), 'INBOX may never be emptied');
 assert_eq('refused', folder_empty_check('Archive'), 'nor an ordinary folder');
 assert_eq('refused', folder_empty_check('Sent'), 'nor Sent');
@@ -1587,7 +1600,8 @@ group('?page=emptyFolder replaces the trash-only route');
 
 $emptySrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains("case 'emptyFolder':", $emptySrc, 'the route exists');
-assert_contains('folder_empty_check($folder)', $emptySrc, 'and the gate runs before anything is deleted');
+assert_contains('folder_empty_check($folder, $folderMap)', $emptySrc,
+    'and the gate runs, with the folder map, before anything is deleted');
 assert_not_contains("case 'emptyTrash':", $emptySrc, 'the trash-only route is gone');
 assert_not_contains('function handle_empty_trash', $emptySrc, 'and so is its handler');
 assert_not_contains('public function emptyTrash', $emptySrc, 'emptyFolder() is the only wiper');
@@ -1647,6 +1661,64 @@ assert_false(imap_folder_name_is_safe("INBOX\r\nA001 DELETE"), 'CRLF injection r
 assert_false(imap_folder_name_is_safe("INBOX\x00"), 'NUL byte rejected');
 assert_false(imap_folder_name_is_safe(''), 'empty name rejected');
 assert_false(imap_folder_name_is_safe(str_repeat('a', 300)), 'absurdly long name rejected');
+
+group('imap_search_query_clean(): no CR/LF or control chars reach TEXT "..."');
+
+assert_eq('hello world', imap_search_query_clean('hello world'), 'a plain query passes through');
+assert_eq('ab', imap_search_query_clean("a\r\nb"), 'CR/LF are stripped, not sent');
+assert_eq('ab', imap_search_query_clean("a\x00\x1f\x7fb"), 'NUL and other control chars are stripped');
+assert_eq('ab', imap_search_query_clean('a"b'), 'quotes cannot break out of the quoted criteria');
+assert_eq('ab', imap_search_query_clean('a\\b'), 'backslashes cannot escape the closing quote');
+assert_eq('zażółć', imap_search_query_clean('zażółć'), 'non-ascii text survives');
+
+group('MailImap enforces folder safety centrally, not per caller');
+
+// No connection (ext-imap absent here, unreachable port elsewhere): every
+// entry point must refuse an unsafe name before any c-client call.
+$guardImap = new MailImap('127.0.0.1', 1, 'u@example.com', 'pw', 'ssl', "INBOX}\r\nDELETE");
+assert_false($guardImap->isConnected(), 'an unsafe constructor mailbox never connects as that mailbox');
+assert_false($guardImap->selectFolder("INBOX}\r\nDELETE"), 'selectFolder() refuses an unsafe name');
+assert_eq(null, $guardImap->statusFor('INBOX}'), 'statusFor() refuses an unsafe name');
+assert_false($guardImap->appendToFolder('INBOX}', 'raw'), 'appendToFolder() refuses an unsafe name');
+assert_false($guardImap->createFolder('INBOX}'), 'createFolder() refuses an unsafe name');
+assert_false($guardImap->deleteFolder('INBOX}'), 'deleteFolder() refuses an unsafe name');
+assert_eq(0, $guardImap->moveManyToFolder([1], 'INBOX}'), 'moveManyToFolder() refuses an unsafe destination');
+assert_false($guardImap->moveToFolder(1, 'INBOX}'), 'moveToFolder() refuses an unsafe destination');
+
+$guardSrc = file_get_contents(__DIR__ . '/../index.php');
+$methodBody = function ($name) use ($guardSrc) {
+    $start = (int)strpos($guardSrc, 'function ' . $name . '(');
+    return substr($guardSrc, $start, (int)strpos($guardSrc, "\n  }\n", $start) - $start);
+};
+assert_contains('imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null',
+    $methodBody('fullPath'), 'fullPath() is the central gate: unsafe names yield null');
+foreach (['selectFolder', 'statusFor', 'appendToFolder', 'createFolder', 'deleteFolder'] as $m) {
+    assert_true(strpos($methodBody($m), 'fullPath($folder)') !== false
+        || strpos($methodBody($m), 'imap_folder_name_is_safe($folder)') !== false,
+        $m . '() goes through the central folder gate');
+}
+assert_contains('imap_folder_name_is_safe($dest)', $methodBody('moveManyToFolder'),
+    'the one mover validates its destination');
+assert_contains('imap_search_query_clean($query)', $methodBody('searchEmails'),
+    'searchEmails() cleans the query before building TEXT criteria');
+assert_not_contains("str_replace(['\"', '\\\\'], '', $query)", $methodBody('searchEmails'),
+    'the old quote-only search strip is gone');
+
+group('MailImap::isExactTrashFolder()/isExactJunkFolder(): destructive gates match exactly');
+
+assert_true(MailImap::isExactTrashFolder('Trash'), 'Trash');
+assert_true(MailImap::isExactTrashFolder('INBOX.Trash'), 'INBOX.Trash keeps working');
+assert_true(MailImap::isExactTrashFolder('INBOX.Deleted Items'), 'a nested Deleted Items');
+assert_false(MailImap::isExactTrashFolder('Work/Trash-2024'), 'Work/Trash-2024 is not Trash');
+assert_false(MailImap::isExactTrashFolder('Trashy'), 'Trashy is not Trash');
+assert_true(MailImap::isExactTrashFolder('Papier', ['trash' => 'Papier']), 'a mapped Trash is Trash');
+assert_false(MailImap::isExactTrashFolder('Other/Papier', ['trash' => 'Papier']),
+    'the map matches the full name, not the final segment');
+assert_true(MailImap::isExactJunkFolder('Spam'), 'Spam');
+assert_true(MailImap::isExactJunkFolder('INBOX.Junk'), 'INBOX.Junk keeps working');
+assert_false(MailImap::isExactJunkFolder('NotSpam'), 'NotSpam is not Junk');
+assert_false(MailImap::isExactJunkFolder('Spam-2024'), 'Spam-2024 is not Junk');
+assert_true(MailImap::isExactJunkFolder('Bulk', ['spam' => 'Bulk']), 'a mapped Spam is Junk');
 
 // ------------------------------------------- sync decision (Phase 3) --------+
 group('sync_decide()');
@@ -3298,18 +3370,21 @@ foreach ($bulkBodies as $fn => $body) {
 
 // Trash means permanent: the delete handler must branch on the folder, not call
 // the move path, or "Delete" on a message already in Trash would refile it.
-assert_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'], 'delete checks for Trash');
+assert_contains('MailImap::isExactTrashFolder($folder, $folderMap)', $bulkBodies['handle_delete'],
+    'delete checks for exact Trash, with the folder map');
+assert_not_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'],
+    'delete never permanent-deletes on a substring match');
 // Body-scoped per branch, not one "calls a *Many variant" guard for the whole
 // function: a single guard passes with the two calls swapped, and the swap
 // destroys mail in one direction and silently refiles it in the other. Deleting
 // something already in Trash must permanently delete; deleting anything else
 // must move it to Trash.
 $delBody = $bulkBodies['handle_delete'];
-$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))'));
+$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))'));
 $trashBranch = substr($trashBranch, 0, (int)strpos($trashBranch, "\n  }\n"));
 assert_contains('deleteManyByUid($uids)', $trashBranch, 'the Trash branch is the permanent one');
 assert_not_contains('moveManyToTrash($uids)', $trashBranch, 'and it never refiles a message that is already in Trash');
-$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))')) + 4);
+$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))')) + 4);
 assert_contains('moveManyToTrash($uids)', $afterTrash, 'the ordinary branch moves to Trash instead of deleting');
 assert_not_contains('deleteManyByUid($uids)', $afterTrash, 'and it never permanently deletes from a live folder');
 
