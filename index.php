@@ -84,7 +84,11 @@ define('SYNC_BODY_PREFETCH', 10);          // bodies fetched per sync for the ne
 define('BODY_CACHE_MAX_ROWS', 300);        // bodies kept per user
 define('BODY_CACHE_MAX_TOTAL', 50 * 1024 * 1024); // bytes of ciphertext kept per user
 define('BODY_CACHE_MAX_BYTES', 1024 * 1024); // a body above this is served, never stored
-define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: 'dev-only-change-me-32-char-key!!');
+// The built-in fallback is public (it ships in this file), so it protects
+// nothing: login_gate() refuses sign-in while it is in effect outside
+// debug/testing, rather than storing a mail password under a known key.
+define('ENCRYPTION_KEY_DEFAULT', 'dev-only-change-me-32-char-key!!');
+define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: ENCRYPTION_KEY_DEFAULT);
 
 $dbPath = getenv('EMMMAIL_DB_PATH') ?: __DIR__ . '/emmmail.sqlite';
 
@@ -5356,11 +5360,37 @@ function email_domain_allowed(string $email): bool
   return in_array(strtolower(trim(substr($email, $at + 1))), $domains, true);
 }
 
+// Refusal for a sign-in that would store the mail password under the public
+// default encryption key. Pure, so the matrix is testable: a configured key
+// always passes, and debug/testing keep the zero-config dev flow working.
+// Production (neither flag) fails closed until the operator sets a key.
+function default_encryption_key_refusal(bool $isDefault, bool $debug, bool $testing): string
+{
+  if (!$isDefault || $debug || $testing) {
+    return '';
+  }
+  return 'Sign-in is unavailable: EMMMAIL_ENCRYPTION_KEY is not configured '
+    . 'on the server. Please contact your administrator.';
+}
+
 // The refusals handle_login() makes before the rate limiter and before any IMAP
-// connection: a lock that cannot be resolved, or a domain off the list. Returns
-// '' when the attempt may go ahead.
+// connection: a lock that cannot be resolved, a domain off the list, or the
+// public default encryption key in production. Returns '' when the attempt
+// may go ahead.
 function login_gate(string $email): string
 {
+  $keyRefusal = default_encryption_key_refusal(
+    ENCRYPTION_KEY === ENCRYPTION_KEY_DEFAULT,
+    APP_DEBUG,
+    defined('EMMMAIL_TESTING')
+  );
+  if ($keyRefusal !== '') {
+    error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset, so the '
+      . 'public default key would protect the session password. Set '
+      . 'EMMMAIL_ENCRYPTION_KEY to a long random secret (e.g. openssl rand -hex 32) '
+      . 'in the server environment and restart.');
+    return $keyRefusal;
+  }
   $lock = server_lock();
   if ($lock['error'] !== '') {
     return $lock['error'];
