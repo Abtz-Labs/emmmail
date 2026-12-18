@@ -88,12 +88,29 @@ define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: 'dev-only-change-me
 
 $dbPath = getenv('EMMMAIL_DB_PATH') ?: __DIR__ . '/emmmail.sqlite';
 
-// Security headers
+// HTTPS: direct TLS, or X-Forwarded-Proto from a proxy the operator named in
+// EMMMAIL_TRUSTED_PROXIES (comma-separated proxy IPs; '1' trusts any proxy
+// and is the weaker choice). EMMMAIL_FORCE_HTTPS=1 redirects plain HTTP to
+// HTTPS before any session cookie is set. Both are opt-in: a plain-HTTP
+// self-hosted install keeps working untouched. The helpers are pure and
+// defined with the core helpers below; PHP binds them before this runs.
+$isHttps = request_is_https($_SERVER);
+$httpsRedirect = PHP_SAPI === 'cli' ? null : https_redirect_url($_SERVER);
+if ($httpsRedirect !== null) {
+  header('Location: ' . $httpsRedirect, true, 308);
+  exit;
+}
+
+// Security headers. 'unsafe-inline' stays for now: the theme bootstrap is an
+// inline script and the views/email bodies carry inline styles, so dropping
+// it is a refactor, not a header change. Everything that can be tightened
+// without one is: no framing, no <base> hijack, forms post only to self,
+// and no plugin/object content at all.
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: DENY');
 header('Referrer-Policy: strict-origin');
-header('Content-Security-Policy: default-src \'self\'; img-src \'self\' data: https:; style-src \'self\' \'unsafe-inline\'; script-src \'self\' \'unsafe-inline\'');
-if (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') {
+header('Content-Security-Policy: default-src \'self\'; img-src \'self\' data: https:; style-src \'self\' \'unsafe-inline\'; script-src \'self\' \'unsafe-inline\'; frame-ancestors \'none\'; base-uri \'self\'; form-action \'self\'; object-src \'none\'');
+if ($isHttps) {
   header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 }
 
@@ -108,7 +125,9 @@ ini_set('session.use_strict_mode', '1');
 session_set_cookie_params([
   'lifetime' => 0,
   'path'     => '/',
-  'secure'   => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+  // Secure on real HTTPS (direct or trusted-proxy), and whenever HTTPS is
+  // forced: after the redirect above the cookie only ever travels over TLS.
+  'secure'   => $isHttps || (getenv('EMMMAIL_FORCE_HTTPS') ?: '') === '1',
   'httponly' => true,
   'samesite' => 'Strict',
 ]);
@@ -164,6 +183,69 @@ function redirect($url)
   exit;
 }
 
+// Whether the operator configured this peer as a trusted proxy, so its
+// X-Forwarded-Proto may be believed. EMMMAIL_TRUSTED_PROXIES is a
+// comma-separated list of proxy IPs matched against REMOTE_ADDR; '1' (or
+// 'true'/'*') trusts any peer and exists for proxies with no stable address
+// -- prefer naming the proxy. Unset means forwarded headers are ignored, so
+// a direct client cannot spoof its way into HSTS/Secure-cookie treatment.
+// Pure: $trusted overrides the env for tests.
+function trusted_proxy_allows_forwarded(array $server, ?string $trusted = null): bool
+{
+  $trusted = trim($trusted ?? (getenv('EMMMAIL_TRUSTED_PROXIES') ?: ''));
+  if ($trusted === '') {
+    return false;
+  }
+  if (in_array(strtolower($trusted), ['1', 'true', 'yes', '*'], true)) {
+    return true;
+  }
+  $remote = trim((string)($server['REMOTE_ADDR'] ?? ''));
+  if ($remote === '') {
+    return false;
+  }
+  foreach (preg_split('/[\s,]+/', $trusted) ?: [] as $proxy) {
+    if ($proxy !== '' && $proxy === $remote) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Is this request HTTPS, directly or via a trusted proxy? Pure.
+function request_is_https(array $server, ?string $trusted = null): bool
+{
+  $https = strtolower((string)($server['HTTPS'] ?? ''));
+  if ($https !== '' && $https !== 'off') {
+    return true;
+  }
+  if (!trusted_proxy_allows_forwarded($server, $trusted)) {
+    return false;
+  }
+  $proto = strtolower(trim(explode(',', (string)($server['HTTP_X_FORWARDED_PROTO'] ?? ''))[0]));
+  return $proto === 'https';
+}
+
+// The HTTPS URL to redirect to when EMMMAIL_FORCE_HTTPS=1, or null when no
+// redirect applies (not forced, already HTTPS, or no usable Host). The host
+// is validated and the path pinned to a local one, so a crafted Host or
+// request URI cannot turn this into an open redirect. Pure.
+function https_redirect_url(array $server, ?string $force = null, ?string $trusted = null): ?string
+{
+  $force = $force ?? (getenv('EMMMAIL_FORCE_HTTPS') ?: '');
+  if ($force !== '1' || request_is_https($server, $trusted)) {
+    return null;
+  }
+  $host = trim((string)($server['HTTP_HOST'] ?? $server['SERVER_NAME'] ?? ''));
+  if (!preg_match('/^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?$/', $host)) {
+    return null;
+  }
+  $uri = (string)($server['REQUEST_URI'] ?? '/');
+  if ($uri === '' || $uri[0] !== '/' || str_starts_with($uri, '//') || preg_match('/[\x00-\x20\x7F]/', $uri)) {
+    $uri = '/';
+  }
+  return 'https://' . $host . $uri;
+}
+
 function flash_set($type, $msg)
 {
   $_SESSION['flash'][$type] = $msg;
@@ -179,6 +261,8 @@ function flash_get()
 // JSON helper
 function json_out($data)
 {
+  // Authenticated mail data: never stored by a browser or shared cache.
+  header('Cache-Control: no-store');
   header('Content-Type: application/json; charset=utf-8');
   echo json_encode($data);
   exit;
@@ -5413,8 +5497,8 @@ function current_user(): ?string
 }
 
 // Build an IMAP connection for the logged-in user (or fail to login).
-// $redirectOnFail = false is for the JSON handlers: a redirect to logout inside a
-// fetch() would destroy the session, and the undo queue with it.
+// $redirectOnFail = false is for the JSON handlers: destroying the session
+// inside a fetch() would take the undo queue with it.
 // $folder, when known, is selected by the open itself (see MailImap::__construct).
 function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?MailImap
 {
@@ -5430,8 +5514,10 @@ function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?Ma
     if (!$redirectOnFail) {
       return null;
     }
-    flash_set('error', 'Unable to connect to the mail server: ' . $imap->lastError);
-    redirect('?page=logout');
+    // Logout is POST+CSRF now, so a GET there would bounce back to the inbox
+    // and loop. End the session here, server-side, instead.
+    destroy_session();
+    redirect('?page=login');
   }
   // Apply user-defined folder role mapping when available.
   $folderMap = json_decode((string)db_get_setting($email, 'protected_folders', '{}'), true);
@@ -5809,7 +5895,9 @@ function handle_login(): void
   render_login();
 }
 
-function handle_logout(): void
+// End the session for real: purge the local cache, expire the cookie,
+// destroy the server-side session. Callers redirect afterwards.
+function destroy_session(): void
 {
   db_purge_cache_for_email(current_user() ?? '');
   $_SESSION = [];
@@ -5817,7 +5905,20 @@ function handle_logout(): void
     $p = session_get_cookie_params();
     setcookie(session_name(), '', time() - 42000, $p['path'], $p['domain'], $p['secure'], $p['httponly']);
   }
-  session_destroy();
+  if (session_status() === PHP_SESSION_ACTIVE) {
+    session_destroy();
+  }
+}
+
+// Logout is a mutation, so POST + CSRF like every other one. A GET (a link
+// in a message, a prefetcher, a typed URL) must not end the session: it
+// just lands back on the inbox, or on login when signed out.
+function handle_logout(): void
+{
+  if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' || !csrf_verify($_POST['csrf_token'] ?? '')) {
+    redirect(empty($_SESSION['logged_in']) ? '?page=login' : '?page=inbox');
+  }
+  destroy_session();
   redirect('?page=login');
 }
 
@@ -6953,6 +7054,7 @@ function handle_download(): void
     redirect('?page=inbox');
   }
   $filename = sanitize_header_value($att['filename'] ?: 'attachment');
+  header('Cache-Control: no-store');
   header('Content-Type: application/octet-stream');
   header('X-Content-Type-Options: nosniff');
   header('Content-Disposition: attachment; filename="' . addcslashes($filename, '"\\') . '"');
@@ -7427,6 +7529,11 @@ function render_page(string $title, string $content, bool $authenticated): void
   $flash = flash_get();
   $user = current_user();
   $authed = $authenticated && $user;
+  if ($authed && !headers_sent()) {
+    // Authenticated HTML carries mail: keep it out of browser/shared caches
+    // (and out of the back-forward cache after logout).
+    header('Cache-Control: no-store');
+  }
   // Folder-map onboarding: once per account, until the user confirms a map.
   // The saveOnboarding route itself is AJAX and never renders a page.
   $onboardingPending = $authed ? onboarding_pending($user, $_GET['page'] ?? '') : false;
@@ -7485,7 +7592,9 @@ function render_page(string $title, string $content, bool $authenticated): void
       . '<button type="button" role="menuitem" data-kb-help>' . icon('help')
       . '<span class="label">Help</span><kbd class="menu-kbd">?</kbd></button>'
       . '<hr class="menu-sep">'
-      . '<a role="menuitem" class="menu-danger" href="?page=logout">' . icon('logout') . ' Logout</a>'
+      . '<form method="POST" action="?page=logout">'
+      . '<input type="hidden" name="csrf_token" value="' . h(csrf_page_token()) . '">'
+      . '<button type="submit" role="menuitem" class="menu-danger">' . icon('logout') . ' Logout</button></form>'
       . '</div></div>'
       . '</header>';
     // Acknowledges a click that is about to cost a round trip. Lives in the
@@ -7838,6 +7947,8 @@ svg.ti { display:inline-block; vertical-align:middle; flex-shrink:0; }
   padding:9px 12px; border:none; border-radius:10px; background:transparent; color:var(--text);
   font-family:inherit; font-size:.9rem; cursor:pointer; text-decoration:none; text-align:left; }
 .account-menu a:hover, .account-menu button:hover { background:var(--surface-3); }
+.account-menu form { display:flex; margin:0; }
+.account-menu form button { flex:1; }
 .account-menu button .label { flex:1; }
 .account-menu button[data-theme-toggle] .icon-sun { display:none; }
 [data-theme="dark"] .account-menu button[data-theme-toggle] .icon-sun { display:inline-flex; }
