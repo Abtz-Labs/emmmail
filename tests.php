@@ -6,6 +6,14 @@ declare(strict_types=1);
  * Run: php tests.php (exit 0 = all pass, 1 = any failure)
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 /* ---------------------------------------------------------------------------
  * Bootstrap
  * ------------------------------------------------------------------------ */
