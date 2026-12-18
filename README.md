@@ -379,6 +379,8 @@ Config is via environment variables read at startup.
 | `EMMMAIL_CAFILE` | (system) | Path to a CA bundle for SMTP TLS verification |
 | `EMMMAIL_ENCRYPTION_KEY` | dev default | Secret used to encrypt the session password |
 | `EMMMAIL_DEBUG` | `0` | Set `1` to surface PHP errors in the response |
+| `EMMMAIL_FORCE_HTTPS` | `0` | Set `1` to redirect plain HTTP to HTTPS (308) and mark the session cookie `Secure` |
+| `EMMMAIL_TRUSTED_PROXIES` | (empty) | Comma-separated proxy IPs whose `X-Forwarded-Proto` is trusted for HSTS/`Secure` cookie (`1` trusts any proxy; prefer naming it) |
 
 Logins are stored per-provider and reused as prefill for the next login.
 
@@ -603,6 +605,11 @@ to consider:
 - **Encryption key.** Set `EMMMAIL_ENCRYPTION_KEY` to a long random secret. It
   is used to encrypt the account password held in the server-side session. The
   built-in default is for development only.
+
+- **HTTPS.** Behind a TLS-terminating proxy, set `EMMMAIL_TRUSTED_PROXIES` to
+  the proxy's IP so `X-Forwarded-Proto: https` still earns HSTS and a `Secure`
+  session cookie. Set `EMMMAIL_FORCE_HTTPS=1` to redirect plain HTTP to HTTPS.
+  Both are opt-in; forwarded headers from unlisted peers are ignored.
 
 - **Do not deploy the `tests/` directory** to production. It is development-only.
 

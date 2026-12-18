@@ -3936,9 +3936,92 @@ group('avatar menu replaces the bare user chip');
 
 assert_contains('data-account-menu', $shell, 'the shell renders an account menu toggle');
 assert_contains('?page=settings', $shell, 'the menu links to settings');
-assert_contains('?page=logout', $shell, 'the menu links to logout');
+assert_contains('?page=logout', $shell, 'the menu posts to logout');
+assert_not_contains('href="?page=logout"', $shell, 'logout is not a GET link any more');
+assert_contains('<form method="POST" action="?page=logout">', $shell,
+    'the menu logout is a POST form');
 assert_contains('data-theme-toggle', $shell, 'the menu carries the theme toggle');
 assert_contains('class="account-menu"', $shell, 'the menu popover is present');
+
+group('logout is POST+CSRF; a GET never destroys the session (source-level)');
+
+$logoutSrc = file_get_contents(__DIR__ . '/../index.php');
+assert_not_contains('href="?page=logout"', $logoutSrc, 'no GET logout link anywhere in the UI');
+assert_not_contains("redirect('?page=logout')", $logoutSrc,
+    'no internal redirect relies on GET logout destroying the session');
+$logoutBody = substr($logoutSrc, (int)strpos($logoutSrc, 'function handle_logout('));
+$logoutBody = substr($logoutBody, 0, (int)strpos($logoutBody, "\n}\n"));
+assert_contains("!== 'POST'", $logoutBody, 'handle_logout() refuses non-POST');
+assert_contains('csrf_verify(', $logoutBody, 'handle_logout() verifies the CSRF token');
+assert_contains("redirect(empty(\$_SESSION['logged_in']) ? '?page=login' : '?page=inbox')", $logoutBody,
+    'a GET logout lands on the inbox (or login), session intact');
+assert_true(strpos($logoutBody, 'csrf_verify(') < strpos($logoutBody, 'destroy_session()'),
+    'the session is destroyed only after the POST+CSRF check');
+$menuLogout = substr($shell, (int)strpos($shell, '<form method="POST" action="?page=logout">'));
+$menuLogout = substr($menuLogout, 0, (int)strpos($menuLogout, '</form>'));
+assert_contains('name="csrf_token"', $menuLogout, 'the menu logout form carries the CSRF token');
+assert_contains('type="submit"', $menuLogout, 'and a real submit button');
+
+group('security headers: CSP tightened, authenticated responses no-store (source-level)');
+
+foreach (["frame-ancestors \\'none\\'", "base-uri \\'self\\'", "form-action \\'self\\'", "object-src \\'none\\'"] as $directive) {
+    assert_contains($directive, $logoutSrc, 'CSP carries ' . $directive);
+}
+$fnBody = function ($name) use ($logoutSrc) {
+    $start = (int)strpos($logoutSrc, 'function ' . $name . '(');
+    return substr($logoutSrc, $start, (int)strpos($logoutSrc, "\n}\n", $start) - $start);
+};
+assert_contains("header('Cache-Control: no-store')", $fnBody('json_out'),
+    'JSON answers are no-store');
+assert_contains("header('Cache-Control: no-store')", $fnBody('handle_download'),
+    'attachment downloads are no-store');
+assert_contains("header('Cache-Control: no-store')", $fnBody('render_page'),
+    'authenticated HTML is no-store');
+assert_contains('if ($authed', $fnBody('render_page'),
+    'the HTML no-store is scoped to authenticated pages');
+assert_contains('Cache-Control: public, max-age=31536000, immutable', $fnBody('handle_asset'),
+    'static assets stay publicly cacheable');
+assert_not_contains('no-store', $fnBody('handle_asset'), 'assets are not no-store');
+
+group('request_is_https()/https_redirect_url(): opt-in HTTPS, trusted proxies only');
+
+assert_true(request_is_https(['HTTPS' => 'on'], ''), 'direct HTTPS counts');
+assert_false(request_is_https(['HTTPS' => 'off'], ''), 'HTTPS=off does not');
+assert_false(request_is_https([], ''), 'plain HTTP does not');
+assert_false(request_is_https(
+    ['REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_PROTO' => 'https'], ''),
+    'a forwarded proto from an unconfigured peer is ignored');
+assert_true(request_is_https(
+    ['REMOTE_ADDR' => '10.0.0.2', 'HTTP_X_FORWARDED_PROTO' => 'https'], '10.0.0.2'),
+    'a forwarded proto from the named proxy counts');
+assert_false(request_is_https(
+    ['REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_PROTO' => 'https'], '10.0.0.2'),
+    'a forwarded proto from a different peer does not');
+assert_true(request_is_https(
+    ['REMOTE_ADDR' => '10.0.0.2', 'HTTP_X_FORWARDED_PROTO' => 'https, http'], '10.0.0.1, 10.0.0.2'),
+    'the first forwarded proto wins, against a proxy list');
+assert_true(request_is_https(
+    ['REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_PROTO' => 'https'], '1'),
+    "'1' trusts any proxy, as documented");
+
+assert_eq(null, https_redirect_url(['HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '/?page=inbox'], '0', ''),
+    'no redirect unless HTTPS is forced');
+assert_eq('https://mail.example.com/?page=inbox',
+    https_redirect_url(['HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '/?page=inbox'], '1', ''),
+    'forced HTTPS redirects plain HTTP, path and query kept');
+assert_eq(null, https_redirect_url(
+    ['HTTPS' => 'on', 'HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '/'], '1', ''),
+    'already HTTPS: no redirect');
+assert_eq(null, https_redirect_url(
+    ['REMOTE_ADDR' => '10.0.0.2', 'HTTP_X_FORWARDED_PROTO' => 'https',
+     'HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '/'], '1', '10.0.0.2'),
+    'HTTPS via a trusted proxy: no redirect loop');
+assert_eq(null, https_redirect_url(
+    ['HTTP_HOST' => "evil.example.com\r\nLocation: https://x", 'REQUEST_URI' => '/'], '1', ''),
+    'a crafted Host earns no redirect');
+assert_eq('https://mail.example.com/',
+    https_redirect_url(['HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '//evil.example.com/x'], '1', ''),
+    'a protocol-relative request URI is pinned to /');
 
 group('modal pages render as a floating overlay, not the app shell');
 
