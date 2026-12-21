@@ -11,13 +11,15 @@ The message body renders in an iframe with
 `sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"` and **NO
 `allow-scripts`**.
 
-- Links open in a new tab. `sanitize_html()` drops the sender's `target`/`rel` and sets
-  `target="_blank" rel="noopener noreferrer"` **only on a real `http(s)://` href**, checked
-  as `saveHTML()` writes it. libxml strips leading space/tab/CR/LF and %-escapes an inner
-  tab, so `ht&#9;tps:` (and `jav&#9;ascript:`) go out as a *relative* app URL. That check is
-  **load-bearing**: the popup escapes the sandbox, so a target on a relative or script URL
-  opens an unsandboxed window on the app origin. Anchors, relative and `mailto:`
-  links keep the in-frame behaviour.
+- Links open in a new tab. `sanitize_html()` drops the sender's `target`/`rel` and keeps an
+  `href` only through a positive allowlist: `https?://`, `mailto:`, `tel:` and `#…`, checked
+  on the canonical form (leading C0/space stripped, tab/CR/LF removed — as browsers parse
+  it). The canonical URL is what is emitted, so a tab-split `ht&#9;tps:` becomes a real
+  `https://` link and gets `target="_blank" rel="noopener noreferrer"`. Relative/absolute
+  app routes, `//host` and backslash spellings, and every other scheme are dropped (link
+  text stays). This is **load-bearing**: the popup escapes the sandbox, so a target on a
+  relative or script URL would open an unsandboxed window on the app origin. `mailto:`,
+  `tel:` and anchors keep in-frame behaviour.
 
 - `sandbox=""` gives an opaque origin, so `contentWindow.document` *throws* in the parent.
   That is why `allow-same-origin` is required for the height measurement.
@@ -46,8 +48,14 @@ drops a subtree whole.
 
 ## Remote images
 Off by default. `images_allowed()` whitelists one **exact** address per line. Two channels,
-one gate: the `src`/`background=` attribute and the CSS `url()`. Blocked URLs are parked on
-`data-blocked-src` with `width`/`height` intact, so the layout does not jump. The
+one gate: the `src`/`background=` attribute and CSS image functions. While blocking, the rule
+is positive: only a `cid:` inline part (no request) may stay. Backslash spellings,
+protocol-relative and relative references (`?page=logout`) are dropped; remote ones are
+parked on `data-blocked-src` with `width`/`height` intact, so the layout does not jump, and
+counted for the reader CTA. Relative/other references are dropped uncounted so the CTA never
+offers to fire an app GET. CSS `url()`, `image-set()`/`-webkit-image-set()`, `cross-fade()`
+and `image()` are stripped while blocking, and names/schemes are compared after CSS
+unescaping so `\75rl(...)` / `\69mage-set(...)` / `@\69mport` do not slip past. The
 `auto_show_images` setting ORs in on top of the `show_remote_images` toggle.
 
 **Assertion trap:** `data-blocked-src="https://x"` *contains* `src="https://x"`, so a test
@@ -59,7 +67,12 @@ Protected folders are enforced by pure gates (`folder_create_check`, `folder_del
 `ok|protected|invalid`) **before any connection is opened**. Hiding a button is presentation,
 not a control. `folder_move_check()` also builds `move_target_options()`, so the picker can
 never offer a move the server will refuse. `folder_empty_check()` is the only thing between a
-stray folder name and total loss, and `emptyFolder()` deletes by SEQUENCE NUMBER.
+stray folder name and total loss, and `emptyFolder()` deletes by SEQUENCE NUMBER. It accepts
+only an exact resolved Trash/Junk (mapped full name or exact final segment, via
+`isExactTrashFolder()`/`isExactJunkFolder()`) and refuses unsafe names; the substring
+classifiers are for non-destructive classification only. `MailImap::fullPath()` rejects an
+unsafe folder name centrally, and `imap_search_query_clean()` strips quotes, backslashes and
+control characters before the search query reaches `TEXT "..."`.
 
 ## Addresses compare case-insensitively
 RFC 5321 says the local part is case-sensitive. Honouring that puts the user back in their own
@@ -78,9 +91,12 @@ applies to any "second copy" of a message.
 
 ## Session and login
 The password lives only in the session, encrypted with libsodium secretbox. The key is
-server-global (`EMMMAIL_ENCRYPTION_KEY`), not session-scoped. One CSRF token per request,
-shared by all forms (`csrf_page_token()`). The login page is a preset dropdown only — never
-auto-detect, and never derive the server from the email domain. `login_attempts` throttles.
+server-global (`EMMMAIL_ENCRYPTION_KEY`), not session-scoped; sign-in is refused while it is
+the public built-in default, unless `EMMMAIL_DEBUG=1` or under test. One CSRF token per
+request, shared by all forms (`csrf_page_token()`). The login page is a preset dropdown only
+— never auto-detect, and never derive the server from the email domain. `login_attempts`
+throttles. Test suites refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs
+and dotfiles.
 
 ## Cached bodies are ciphertext
 Message bodies in `message_bodies` are secretbox'd under a key derived from the **mail

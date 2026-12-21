@@ -84,7 +84,11 @@ define('SYNC_BODY_PREFETCH', 10);          // bodies fetched per sync for the ne
 define('BODY_CACHE_MAX_ROWS', 300);        // bodies kept per user
 define('BODY_CACHE_MAX_TOTAL', 50 * 1024 * 1024); // bytes of ciphertext kept per user
 define('BODY_CACHE_MAX_BYTES', 1024 * 1024); // a body above this is served, never stored
-define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: 'dev-only-change-me-32-char-key!!');
+// The built-in fallback is public (it ships in this file), so it protects
+// nothing: login_gate() refuses sign-in while it is in effect outside
+// debug/testing, rather than storing a mail password under a known key.
+define('ENCRYPTION_KEY_DEFAULT', 'dev-only-change-me-32-char-key!!');
+define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: ENCRYPTION_KEY_DEFAULT);
 
 $dbPath = getenv('EMMMAIL_DB_PATH') ?: __DIR__ . '/emmmail.sqlite';
 
@@ -257,31 +261,203 @@ function images_allowed(string $sender, bool $onByDefault, string $whitelist): b
 }
 
 /**
- * Is this a third-party URL, i.e. one that leaks a request when rendered?
- * Pure. Protocol-relative counts: '//host/x.png' is as remote as https.
+ * A mail URL as the browser will parse it. Pure.
+ *
+ * Browsers strip leading C0 controls and space, and remove tab/CR/LF anywhere,
+ * before deciding what a URL is -- so `ht<TAB>tps:` is https and
+ * `<C0> javascript:` is script. Checking the raw attribute instead lets the
+ * sender spell a URL one way for us and another for the browser. The
+ * canonical form is also what sanitize_html() emits, so what was checked is
+ * what loads. (libxml would otherwise %-escape an inner tab, turning the
+ * checked https URL back into a relative app URL.)
  */
-function url_is_remote(string $url): bool
+function mail_url_canonical(string $url): string
 {
-  return (bool)preg_match('#^\s*(?:https?:)?//#i', $url);
+  return str_replace(["\t", "\r", "\n"], '', ltrim($url, "\x00..\x20"));
 }
 
 /**
- * Strip remote url(...) references from CSS, counting what went. Pure.
- * The second image channel, live only because sanitize_html() keeps CSS now.
+ * Is this a third-party URL, i.e. one that leaks a request when rendered?
+ * Pure. Protocol-relative counts, and so do the backslash spellings:
+ * browsers resolve '\' as '/' in special-scheme URLs, so 'https:\\host/x'
+ * and '\\host/x' fetch exactly like their slash forms.
+ */
+function url_is_remote(string $url): bool
+{
+  return (bool)preg_match(
+    '#^(?:(?:https?|ftp):[/\\\\]|[/\\\\]{2}|[a-z][a-z0-9+.-]*://)#i',
+    mail_url_canonical($url)
+  );
+}
+
+/**
+ * May this href stay in a message? Pure. A positive allowlist, checked on the
+ * canonical form: web links, mailto:, tel: and in-page anchors. Everything
+ * else goes -- relative and absolute app routes (?page=logout), scheme-
+ * relative and backslash spellings, and every other scheme -- so a sender
+ * link can never point into the app itself.
+ */
+function mail_href_ok(string $url): bool
+{
+  return (bool)preg_match('~^(?:https?://|mailto:|tel:|#)~i', mail_url_canonical($url));
+}
+
+/**
+ * Decode CSS escapes, as the CSS parser does before matching a token. Pure.
+ * '\68ttps' is the identifier 'https'; '\75rl' is the function 'url'.
+ */
+function css_unescape(string $s): string
+{
+  return (string)preg_replace_callback(
+    '/\\\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|(.))/s',
+    function ($m) {
+      if (($m[1] ?? '') !== '') {
+        $cp = (int)hexdec($m[1]);
+        if ($cp === 0 || $cp > 0x10FFFF || ($cp >= 0xD800 && $cp <= 0xDFFF)) {
+          return "\u{FFFD}";
+        }
+        return mb_chr($cp, 'UTF-8');
+      }
+      // A backslash-newline is a line continuation: it vanishes.
+      return ($m[2] ?? '') !== '' ? '' : (string)($m[3] ?? '');
+    },
+    $s
+  );
+}
+
+/**
+ * The end of the CSS string starting at $i (a quote), past its closing quote.
+ * Pure. An unterminated string runs to the end, as it does for the browser.
+ */
+function css_string_end(string $css, int $i): int
+{
+  $quote = $css[$i];
+  $len = strlen($css);
+  for ($i++; $i < $len; $i++) {
+    if ($css[$i] === '\\') {
+      $i++; // an escaped character cannot close the string
+    } elseif ($css[$i] === $quote) {
+      return $i + 1;
+    }
+  }
+  return $len;
+}
+
+/**
+ * The parenthesised part of the CSS function whose '(' is at $open, and the
+ * offset just past it. Pure. Balanced, string- and escape-aware, so
+ * image-set("a)b" 1x) is one token. Unterminated runs to the end.
+ *
+ * @return array{0:string,1:int}
+ */
+function css_function_token(string $css, int $open, string $close = ')'): array
+{
+  $openChar = $css[$open];
+  $len = strlen($css);
+  $depth = 0;
+  for ($i = $open; $i < $len; $i++) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $i = css_string_end($css, $i) - 1;
+    } elseif ($c === '\\') {
+      $i++;
+    } elseif ($c === $openChar) {
+      $depth++;
+    } elseif ($c === $close && --$depth === 0) {
+      return [substr($css, $open, $i - $open + 1), $i + 1];
+    }
+  }
+  return [substr($css, $open), $len];
+}
+
+/**
+ * Strip image references from CSS while remote images are blocked, counting
+ * the remote ones held back for the reader's CTA. Pure.
+ *
+ * The rule is positive, like the src attribute: a url() may stay only when it
+ * is a cid: inline part, which makes no request. Everything else goes --
+ * backslash and relative spellings included, because a relative url()
+ * resolves into the app and opening the message would fire that GET.
+ * image-set()/cross-fade() fetch from a bare string with no url() at all, so
+ * the whole function goes. Names and schemes are compared after CSS
+ * unescaping, or '\75rl(\68ttps://…)' walks straight past a text match.
+ * Relative and other non-remote references are dropped but not counted: they
+ * are not remote images, and counting them would make the CTA offer to load
+ * an app route.
  */
 function css_strip_remote_urls(string $css, int &$blocked): string
 {
-  return (string)preg_replace_callback(
-    '/url\(\s*([\'"]?)([^\'")]+)\1\s*\)/i',
-    function ($m) use (&$blocked) {
-      if (!url_is_remote($m[2])) {
-        return $m[0];
+  $out = '';
+  $len = strlen($css);
+  $i = 0;
+  while ($i < $len) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $end = css_string_end($css, $i);
+      $out .= substr($css, $i, $end - $i);
+      $i = $end;
+      continue;
+    }
+    // sanitize_css() removes @import/@charset/@namespace spelled plainly;
+    // an escaped spelling ('@\69mport') is the same at-rule to the parser.
+    if ($c === '@' && preg_match('/\G@((?:\\\\.|[a-zA-Z0-9_-])+)/s', $css, $m, 0, $i)
+      && in_array(strtolower(css_unescape($m[1])), ['import', 'charset', 'namespace'], true)) {
+      $i += strlen($m[0]);
+      while ($i < $len) {
+        if ($css[$i] === '"' || $css[$i] === "'") {
+          $i = css_string_end($css, $i);
+        } elseif ($css[$i] === ';') {
+          $i++;
+          break;
+        } elseif ($css[$i] === '{') {
+          [, $i] = css_function_token($css, $i, '}');
+          break;
+        } elseif ($css[$i] === '}') {
+          break; // the enclosing rule's close is not ours to eat
+        } else {
+          $i++;
+        }
       }
-      $blocked++;
-      return 'none';
-    },
-    $css
-  );
+      continue;
+    }
+    if ((ctype_alpha($c) || $c === '_' || $c === '-' || $c === '\\' || ord($c) >= 0x80)
+      && preg_match('/\G(?:\\\\.|[a-zA-Z_\x80-\xff-])(?:\\\\.|[a-zA-Z0-9_\x80-\xff-])*/s', $css, $m, 0, $i)) {
+      $ident = $m[0];
+      $after = $i + strlen($ident);
+      $name = strtolower(css_unescape($ident));
+      if (($css[$after] ?? '') === '('
+        && in_array($name, ['url', 'image', 'image-set', '-webkit-image-set', 'cross-fade', '-webkit-cross-fade'], true)) {
+        [$token, $end] = css_function_token($css, $after);
+        if ($name === 'url') {
+          $inner = trim(substr($token, 1, str_ends_with($token, ')') ? -1 : null));
+          if (strlen($inner) >= 2 && ($inner[0] === '"' || $inner[0] === "'")
+            && str_ends_with($inner, $inner[0])) {
+            $inner = substr($inner, 1, -1);
+          }
+          $ref = css_unescape($inner);
+          if (stripos(mail_url_canonical($ref), 'cid:') === 0) {
+            $out .= $ident . $token;
+          } else {
+            if (url_is_remote($inner) || url_is_remote($ref)) {
+              $blocked++;
+            }
+            $out .= 'none';
+          }
+        } else {
+          $blocked++;
+          $out .= 'none';
+        }
+        $i = $end;
+        continue;
+      }
+      $out .= $ident;
+      $i = $after;
+      continue;
+    }
+    $out .= $c;
+    $i++;
+  }
+  return $out;
 }
 
 /**
@@ -471,21 +647,37 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
               continue;
             }
           }
-          if ($name === 'href' || $name === 'src' || $name === 'background') {
-            if (preg_match('#^\s*(javascript|vbscript|data)\s*:#i', (string)$val)) {
+          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
+          // Links are a positive allowlist on the canonical form (see
+          // mail_href_ok()): a relative or backslash href resolves into the
+          // app, and must not survive however the image gate is set.
+          if ($name === 'href' && in_array('href', $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (!mail_href_ok($val)) {
               continue;
             }
           }
-          // Third-party image references are held aside, not dropped: the reader
-          // offers to load them, and width/height stay so the layout holds.
-          if ($blockRemote && ($name === 'src' || $name === 'background') && url_is_remote((string)$val)) {
-            $blocked++;
-            if ($name === 'src') {
-              $attrs['data-blocked-src'] = $val;
+          if (($name === 'src' || $name === 'background') && in_array($name, $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (preg_match('#^(?:javascript|vbscript|data):#i', $val)) {
+              continue;
             }
-            continue;
+            // While blocking, only a cid: inline part may load -- it makes no
+            // request. A remote reference is held aside, not dropped: the
+            // reader offers to load it, and width/height stay so the layout
+            // holds. Anything else (relative app routes, backslash-relative
+            // spellings, other schemes) is dropped outright and not counted,
+            // or the CTA would offer to fire an app GET on "show images".
+            if ($blockRemote && stripos($val, 'cid:') !== 0) {
+              if (url_is_remote($val)) {
+                $blocked++;
+                if ($name === 'src') {
+                  $attrs['data-blocked-src'] = $val;
+                }
+              }
+              continue;
+            }
           }
-          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
           if (in_array($name, $permitted, true)) {
             $attrs[$name] = $val;
           }
@@ -498,13 +690,12 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
           $child->setAttribute($name, $val);
         }
         // A web link opens in a new tab: the frame allows popups that escape the
-        // sandbox. Only a real http(s) URL, checked as saveHTML() writes it:
-        // libxml strips the leading space/tab/CR/LF and %-escapes an inner tab,
-        // so `ht&#9;tps:` goes out as a RELATIVE app URL and must get no target.
-        // Anchors, relative and mailto: links keep their in-frame behaviour.
+        // sandbox. Only a real http(s):// URL gets one -- the href above is
+        // already canonicalised and allowlisted, so this is the URL the
+        // browser will parse. Anchors and mailto:/tel: keep in-frame behaviour.
         if (
           $tag === 'a' && isset($attrs['href'])
-          && preg_match('#^https?://#i', ltrim((string)$attrs['href'], " \t\r\n"))
+          && preg_match('#^https?://#i', (string)$attrs['href'])
         ) {
           $child->setAttribute('target', '_blank');
           $child->setAttribute('rel', 'noopener noreferrer');
@@ -3315,6 +3506,15 @@ function imap_folder_name_is_safe(string $folder): bool
   return !preg_match('/[\x00-\x1F\x7F]/', $folder);
 }
 
+// A user search query interpolated into the IMAP criteria TEXT "...". Quotes
+// and backslashes would break out of the quoted string; CR/LF and the other
+// control characters would inject a second IMAP command. Strip all of them.
+// Pure, so the rule is testable without a connection.
+function imap_search_query_clean(string $query): string
+{
+  return (string)preg_replace('/[\x00-\x1F\x7F"\\\\]/', '', $query);
+}
+
 // Drive one sync for the sync endpoint. Separate from handle_sync() so it can be
 // tested without a session or HTTP.
 //
@@ -3905,7 +4105,9 @@ class MailImap
 
     $verify = IMAP_VERIFY_CERT ? '' : '/novalidate-cert';
     $this->serverPrefix = '{' . $server . ':' . $port . '/imap/' . $encryption . $verify . '}';
-    if ($mailbox !== '') {
+    // An unsafe mailbox name never reaches the c-client spec; the half-open
+    // below still connects, and selectFolder() refuses the name again.
+    if ($mailbox !== '' && imap_folder_name_is_safe($mailbox)) {
       @imap_errors();
       $this->conn = @imap_open($this->serverPrefix . $mailbox, $username, $password, OP_SILENT, 1);
       $errs = @imap_errors();
@@ -3960,9 +4162,13 @@ class MailImap
     $this->disconnect();
   }
 
-  private function fullPath(string $folder): string
+  // The one place a folder name joins the c-client mailbox spec, so the one
+  // place the safety rule is enforced for every caller: an unsafe name (braces
+  // redirecting the connection, CR/LF injecting a command) yields null, and
+  // each caller refuses instead of sending anything.
+  private function fullPath(string $folder): ?string
   {
-    return $this->serverPrefix . $folder;
+    return imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null;
   }
 
   /**
@@ -3973,6 +4179,10 @@ class MailImap
    */
   public function selectFolder(string $folder, bool $force = false): bool
   {
+    if (!imap_folder_name_is_safe($folder)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     // Already selected: skip the round trip. The memo is only ever set after a
     // verified select, so a failed select can never be short-circuited into
     // looking like a success -- callers would then operate on the wrong mailbox.
@@ -4184,6 +4394,45 @@ class MailImap
     $n = strtolower($folder);
     return in_array($n, ['junk', 'spam', 'junk e-mail', 'bulk mail'], true)
       || strpos($n, 'junk') !== false || strpos($n, 'spam') !== false;
+  }
+
+  // The destructive gates (empty-folder, permanent delete) must not use the
+  // substring classifiers above: Work/Trash-2024 and NotSpam are ordinary
+  // folders, and emptying one destroys mail. These match only a resolved
+  // Trash/Junk: the folder map's exact full name when the user mapped one,
+  // or an exact known name as the final path segment (INBOX.Trash and
+  // [Gmail]/Trash count; Trash-2024 does not). Pure and static, like the
+  // classifiers, so handlers and render copy ask the same question.
+  public static function isExactTrashFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['trash', 'kosz', 'kosz na śmieci', 'deleted', 'deleted items'],
+      $folderMap['trash'] ?? null
+    );
+  }
+
+  public static function isExactJunkFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['junk', 'spam', 'junk e-mail', 'bulk mail'],
+      $folderMap['spam'] ?? $folderMap['junk'] ?? null
+    );
+  }
+
+  private static function isExactRoleFolder(string $folder, array $names, $mapped): bool
+  {
+    $folder = trim($folder);
+    if ($folder === '') {
+      return false;
+    }
+    if (is_string($mapped) && trim($mapped) !== '' && strcasecmp($folder, trim($mapped)) === 0) {
+      return true;
+    }
+    $parts = preg_split('#[./]#', $folder) ?: [];
+    $last = trim((string)end($parts));
+    return $last !== '' && in_array(mb_strtolower($last, 'UTF-8'), $names, true);
   }
 
   public static function isArchiveFolder(string $folder): bool
@@ -4652,7 +4901,7 @@ class MailImap
     if (!$this->selectFolder($folder)) {
       return ['emails' => [], 'total' => 0, 'pages' => 0, 'current_page' => $page, 'query' => $query];
     }
-    $escaped = str_replace(['"', '\\'], '', $query);
+    $escaped = imap_search_query_clean($query);
     // Single TEXT search (covers subject, from, body) with UTF-8 charset.
     // Message numbers, not SE_UID: see getEmails() on the FT_UID cost.
     $msgnos = @imap_search($this->conn, 'TEXT "' . $escaped . '"', SE_FREE, 'UTF-8');
@@ -4742,6 +4991,12 @@ class MailImap
 
   public function moveManyToFolder(array $uids, string $dest): int
   {
+    // The destination is a mailbox name like any other: refuse an unsafe one
+    // here, in the one mover, rather than trusting every caller to check.
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return 0;
+    }
     $uids = array_values(array_filter($uids, function ($n) {
       return is_int($n) && $n > 0;
     }));
@@ -4757,6 +5012,10 @@ class MailImap
 
   public function moveToFolder(int $uid, string $dest): bool
   {
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     if ($uid < 1) {
       return false; // imap_msgno() throws below 1
     }
@@ -4811,7 +5070,12 @@ class MailImap
 
   public function appendToFolder(string $folder, string $rawMessage, string $flags = '\\Seen'): bool
   {
-    return (bool)@imap_append($this->conn, $this->fullPath($folder), $rawMessage, $flags);
+    $path = $this->fullPath($folder);
+    if ($path === null || !$this->conn) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
+    return (bool)@imap_append($this->conn, $path, $rawMessage, $flags);
   }
 
   // --- Mailbox management ---
@@ -4823,8 +5087,13 @@ class MailImap
 
   public function createFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_createmailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_createmailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -4835,8 +5104,13 @@ class MailImap
 
   public function deleteFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_deletemailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_deletemailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -4858,10 +5132,11 @@ class MailImap
    */
   public function statusFor(string $folder): ?array
   {
-    if (!$this->conn) {
+    $path = $this->fullPath($folder);
+    if (!$this->conn || $path === null) {
       return null;
     }
-    $s = @imap_status($this->conn, $this->fullPath($folder), SA_ALL);
+    $s = @imap_status($this->conn, $path, SA_ALL);
     if (!$s) {
       return null;
     }
@@ -4893,7 +5168,7 @@ class MailImap
    */
   public function storageQuota(string $mailbox = 'INBOX'): ?array
   {
-    if (!$this->conn || !function_exists('imap_get_quotaroot')) {
+    if (!$this->conn || !function_exists('imap_get_quotaroot') || !imap_folder_name_is_safe($mailbox)) {
       return null;
     }
     @imap_errors();
@@ -5396,11 +5671,37 @@ function email_domain_allowed(string $email): bool
   return in_array(strtolower(trim(substr($email, $at + 1))), $domains, true);
 }
 
+// Refusal for a sign-in that would store the mail password under the public
+// default encryption key. Pure, so the matrix is testable: a configured key
+// always passes, and debug/testing keep the zero-config dev flow working.
+// Production (neither flag) fails closed until the operator sets a key.
+function default_encryption_key_refusal(bool $isDefault, bool $debug, bool $testing): string
+{
+  if (!$isDefault || $debug || $testing) {
+    return '';
+  }
+  return 'Sign-in is unavailable: EMMMAIL_ENCRYPTION_KEY is not configured '
+    . 'on the server. Please contact your administrator.';
+}
+
 // The refusals handle_login() makes before the rate limiter and before any IMAP
-// connection: a lock that cannot be resolved, or a domain off the list. Returns
-// '' when the attempt may go ahead.
+// connection: a lock that cannot be resolved, a domain off the list, or the
+// public default encryption key in production. Returns '' when the attempt
+// may go ahead.
 function login_gate(string $email): string
 {
+  $keyRefusal = default_encryption_key_refusal(
+    ENCRYPTION_KEY === ENCRYPTION_KEY_DEFAULT,
+    APP_DEBUG,
+    defined('EMMMAIL_TESTING')
+  );
+  if ($keyRefusal !== '') {
+    error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset, so the '
+      . 'public default key would protect the session password. Set '
+      . 'EMMMAIL_ENCRYPTION_KEY to a long random secret (e.g. openssl rand -hex 32) '
+      . 'in the server environment and restart.');
+    return $keyRefusal;
+  }
   $lock = server_lock();
   if ($lock['error'] !== '') {
     return $lock['error'];
@@ -5967,6 +6268,7 @@ function folder_listing_data(string $folder): array
 // The render payload render_inbox()/view_mailbox() expect, for one folder.
 function folder_listing_view_data(array $data, string $folder, string $title): array
 {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   return [
     'emails'         => $data['emails'],
     'total'          => $data['total'],
@@ -5975,12 +6277,14 @@ function folder_listing_view_data(array $data, string $folder, string $title): a
     'current_folder' => $folder,
     'title'          => $title,
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    // Exact, not substring: these flags offer Empty/Restore and hide Spam,
+    // so Work/Trash-2024 and NotSpam must not carry them.
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'threads'        => !empty($data['threads']),
     'folders'        => $data['folders'],
-    'folder_map'     => json_decode((string)user_setting('protected_folders', '{}'), true) ?: null,
+    'folder_map'     => $folderMap,
     'search_query'   => '',
     'last_sync_ts'   => $data['last_sync_ts'],
   ];
@@ -6807,8 +7111,11 @@ function handle_delete(): void
     respond_mutation(false, 'Could not open the folder.', $folder);
   }
   $me = current_user();
-  // Already in Trash means the user asked for the permanent one.
-  if (MailImap::isTrashFolder($folder)) {
+  // Already in Trash means the user asked for the permanent one. Exact match
+  // only: a folder merely containing "trash" (Work/Trash-2024) is ordinary
+  // mail and moves to Trash like anything else.
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (MailImap::isExactTrashFolder($folder, $folderMap)) {
     $count = $imap->deleteManyByUid($uids);
     if ($count > 0) {
       foreach ($uids as $uid) {
@@ -6951,13 +7258,14 @@ function handle_empty_folder(): void
     exit('Forbidden');
   }
   $folder = urldecode($_POST['folder'] ?? '');
-  if (folder_empty_check($folder) !== 'ok') {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (folder_empty_check($folder, $folderMap) !== 'ok') {
     flash_set('error', 'That folder cannot be emptied.');
     redirect('?page=folder&folder=' . urlencode($folder ?: 'INBOX'));
   }
   $imap = imap_for_session();
   $ok = $imap->emptyFolder($folder);
-  $label = MailImap::isJunkFolder($folder) ? 'Spam' : 'Trash';
+  $label = MailImap::isExactJunkFolder($folder, $folderMap) ? 'Spam' : 'Trash';
   flash_set($ok ? 'success' : 'error', $ok ? $label . ' emptied.' : 'Could not empty ' . $label . '.');
   if ($ok) {
     db_delete_messages(current_user(), $folder);
@@ -7262,12 +7570,13 @@ function handle_search(): void
     return $imapHolder;
   };
 
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   $base = [
     'current_folder' => $folder,
     'title'          => "Search: \"$query\"",
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'search_query'   => $query,
     'last_sync_ts'   => (int)(db_get_folder_state($me, $folder)['last_sync_ts'] ?? 0),
@@ -11906,7 +12215,7 @@ function move_target_options(array $folders, string $from): string
 // with no undo. No list, or no Trash in it, proves nothing, so it answers yes.
 function delete_is_permanent(string $folder, array $folders = [], ?array $folderMap = null): bool
 {
-  return MailImap::isTrashFolder($folder) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
+  return MailImap::isExactTrashFolder($folder, $folderMap) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
 }
 
 // The wording for a delete confirm. It says "permanently" exactly when
@@ -12587,12 +12896,16 @@ function folder_move_check(string $from, string $to, array $folders): string
  * the only thing standing between a stray folder name and total data loss. Only
  * the two mailboxes whose contents are already discarded may be emptied.
  */
-function folder_empty_check(string $folder): string
+function folder_empty_check(string $folder, ?array $folderMap = null): string
 {
-  if (trim($folder) === '') {
+  if (trim($folder) === '' || !imap_folder_name_is_safe($folder)) {
     return 'refused';
   }
-  return (MailImap::isTrashFolder($folder) || MailImap::isJunkFolder($folder)) ? 'ok' : 'refused';
+  // Exact resolved Trash/Junk only: the substring classifiers would also
+  // pass Work/Trash-2024 and NotSpam, and this gate guards a whole-mailbox
+  // wipe. The user's folder map, when set, names the real Trash/Spam.
+  return (MailImap::isExactTrashFolder($folder, $folderMap)
+    || MailImap::isExactJunkFolder($folder, $folderMap)) ? 'ok' : 'refused';
 }
 
 // Gate for creating a folder: 'ok' or 'invalid'. Pure. A name that collides with
@@ -12737,7 +13050,7 @@ function view_message_actions(array $email, int $uid, string $folder, string $me
     . icon('arrow-back') . ' <span class="btn-label">Back</span></a>'
     : '';
   // Spam has nowhere to go from Spam, so the button is not rendered there.
-  $spamButton = MailImap::isJunkFolder($folder) ? ''
+  $spamButton = MailImap::isExactJunkFolder($folder) ? ''
     : '<form method="POST" action="?page=spam" style="display:inline" '
     . 'onsubmit="rowAction(' . $uid . ', \'' . $enc . '\', \'?page=spam\', \'remove\', null, \'?page=inbox\'); return false;">'
     . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
