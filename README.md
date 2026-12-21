@@ -380,8 +380,9 @@ Config is via environment variables read at startup.
 | `EMMMAIL_VERIFY_CERT` | `1` | Set `0` to skip TLS certificate verification |
 | `EMMMAIL_CAFILE` | (system) | Path to a CA bundle for SMTP TLS verification |
 | `EMMMAIL_ENCRYPTION_KEY` | (required) | Secret used to encrypt the session password; sign-in is refused while unset outside `EMMMAIL_DEBUG=1` |
-| `EMMMAIL_TRUSTED_PROXIES` | (empty) | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` the login rate limiter may believe; empty = always use the direct peer address |
+| `EMMMAIL_TRUSTED_PROXIES` | (empty) | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` / `X-Forwarded-Proto` may be believed (login rate limiter, HTTPS detection); empty = direct peer only |
 | `EMMMAIL_DEBUG` | `0` | Set `1` to surface PHP errors in the response |
+| `EMMMAIL_FORCE_HTTPS` | `0` | Set `1` to redirect plain HTTP to HTTPS (308) and mark the session cookie `Secure` |
 
 The login form is never prefilled from stored settings before authentication
 (that would disclose a saved account's server config to anyone who types its
@@ -624,6 +625,12 @@ to consider:
   `EMMMAIL_DB_PATH` outside the document root too: the in-docroot default
   relies on `.htaccess` to keep the database and its `-wal`/`-shm` sidecars
   from being downloaded.
+
+- **HTTPS.** Behind a TLS-terminating proxy, set `EMMMAIL_TRUSTED_PROXIES` to
+  the proxy's IP or CIDR range so `X-Forwarded-Proto: https` still earns HSTS
+  and a `Secure` session cookie. Set `EMMMAIL_FORCE_HTTPS=1` to redirect plain
+  HTTP to HTTPS. Both are opt-in; forwarded headers from unlisted peers are
+  ignored.
 
 - **Do not deploy the `tests/` directory** (or `tests.php`) to production.
   It is development-only. If it is deployed anyway, `.htaccess` blocks it

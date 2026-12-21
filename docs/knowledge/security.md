@@ -4,7 +4,10 @@
 It reads `script-src 'self' 'unsafe-inline'`, because `render_page` emits an inline
 `<script>` (the theme bootstrap, the onboarding trigger). A nonce would be a real barrier.
 **Treat inline script in the main DOM as trusted-adjacent, not as safe**, and never treat the
-CSP as the reason something is OK.
+CSP as the reason something is OK. The same header carries `frame-ancestors 'none'`,
+`base-uri 'self'`, `form-action 'self'` and `object-src 'none'`. Authenticated HTML, JSON
+answers and attachment downloads send `Cache-Control: no-store`; static assets stay
+publicly cacheable.
 
 ## The read iframe
 The message body renders in an iframe with
@@ -115,6 +118,13 @@ log, so the pre-auth form is not a port-scan oracle.
 to the secure default, enforced in `resolve_mail_config()` and again in `MailImap`/
 `smtp_connect()`. SMTP `tls` requires STARTTLS and a successful EHLO after TLS before AUTH;
 SMTP `ssl` uses implicit TLS (`ssl://`).
+
+Logout is **POST + CSRF**: a GET `?page=logout` redirects without destroying the session, and
+internal IMAP failures call `destroy_session()` server-side instead of redirecting to GET
+logout. Opt-in HTTPS: `EMMMAIL_FORCE_HTTPS=1` 308-redirects plain HTTP before any session
+cookie (host validated, no open redirect) and marks the cookie `Secure`;
+`X-Forwarded-Proto` is trusted only from `EMMMAIL_TRUSTED_PROXIES` (the same IP/CIDR matcher
+as `client_ip()`).
 
 **Local data is bound to the authenticating server.** Every table is keyed by
 `account_key(email, imap_host, imap_port)` (`current_user()`), never by the bare email;
