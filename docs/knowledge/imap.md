@@ -238,3 +238,19 @@ delete copy calls it with the list the render path already holds. `delete_is_per
 is `isTrashFolder($folder) || findTrashFolderIn(...) === null`, so the copy warns
 "permanently" in exactly the two cases the handler hard-deletes. An empty or missing
 list also warns: nothing proves a Trash exists. Only the detection remains unfixed.
+
+## Worker sync and the lease
+
+The optional worker (`apiSync` / `php index.php worker`, scope `sync`) reuses
+`sync_request()` exactly like the poll — same throttles, same invariants —
+for INBOX + Sent + counts sweep, writing cache under the token's bound
+`account_key` even when the identity username differs. Body prefetch happens
+only when the token seals the real body key; a key derived from an identity
+password would poison the body cache with rows the UI cannot open. A
+per-account lease (`api_sync_leases`, conditional-update acquire, expiry
+takeover) keeps worker and UI poll from reconciling concurrently: whoever
+loses answers from cache. The render path is cache-first (listing chrome,
+local search including misses, Settings storage estimate); the folder list
+is refreshed by whichever sync already holds a connection, not on render.
+Mutations, send, draft edit and attachment download stay live — they change
+or fetch server state the cache cannot authoritatively answer for.

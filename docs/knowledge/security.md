@@ -162,3 +162,51 @@ the last `@`, and `view_login()` shows the first one as the email placeholder.
 `handle_save_draft` and `handle_send`: past `post_max_size` PHP empties `$_POST`/`$_FILES`, so
 without the early check the user sees "Security token invalid." instead of "Message too
 large".
+
+## API tokens seal their credential; the server stores no usable auth
+
+The token routes (`apiSend`, `apiSync`, `apiRead`, `apiOrganize`, `apiDraft`)
+are the routes with no session and no CSRF: a Bearer token is the credential
+and it is not ambient. The UX mirrors Tasssks (generate in Settings, shown
+once, listed with last-used, revocable) with its weaknesses fixed: tokens
+are scoped and expiring, creation requires password re-auth (compared
+`hash_equals()` against the session copy; failures throttle in `api_attempts`
+kind `token_create`, never `login_attempts`, so guessing cannot lock sign-in),
+and the worker token travels in the `Authorization` header or CLI
+env/stdin, never a URL query or argv.
+
+**The invariant:** a token row holds the secret's SHA-256 hash and the mail
+credential encrypted under an Argon2id key derived from the secret itself
+(salt bound to the token id, so rows cannot be swapped; the key is never the
+stored hash). The server alone decrypts nothing. **Token + database together
+decrypt the identity password** — that sentence belongs in every doc surface,
+with its mitigations: service-limited revocable provider identity per token,
+one token per scope, short-ish expiry, revoke wipes the ciphertext. The
+optional sealed body key is the same shape and the same warning. The `read`
+scope is mailbox-content access; `read:attachments` is separate because
+bytes are the highest-value exfiltration path. Invalid/expired/revoked are
+one generic 401; only a proven token lacking the scope gets 403. Auth
+failures throttle per `client_ip()` in `api_attempts`, apart from
+`login_attempts`. The audit log records token/action/result only — no column
+can hold content, subjects or recipients. Creation validates an entered
+identity against IMAP (and SMTP for send) with hosts from the session config,
+never from the form; the identity must belong to the same mailbox, which the
+server cannot prove — cache writes always use the bound `account_key`.
+
+**Scope lives in the token, never in the request.** Fixed From, recipient
+allowlist, unknown JSON fields refused (cc/bcc/from are exactly the scope
+send does not have), PDF only by magic + `%%EOF`, daily cap per token.
+Organize has no delete/spam/empty action by design. Read is cache-first with
+freshness; live fetch is a creation-time constraint, labelled in the
+response; raw HTML is never returned; reading never marks seen.
+
+**Idempotency ordering is load-bearing:** IMAP connect, Sent `TEXT` search
+for the stamped `X-Emmmail-Idempotency-Key` (c-client has no `HEADER` key;
+`uidSet()` null means not-found-or-failed, so the ledger is primary), then
+the `api_send_log` claim (per account + key), then SMTP. `smtp_send()`'s
+`$stage` out-param marks the DATA terminator: failure after it with no
+verdict is `unknown` and burns the key (`409 outcome_unknown`, manual
+resolution) because a retry could duplicate an invoice; an explicit
+rejection is `failed` and may retry. SMTP success with a failed Sent append
+still answers 200 with `filed_in_sent: false` — never invite a retry of a
+delivered message. Contacts are not recorded for API sends.

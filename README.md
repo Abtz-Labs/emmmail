@@ -26,6 +26,11 @@ That's the whole stack.
 - Inbox sorted by received time (newest first)
 - Folders ordered sensibly: Inbox, Drafts, Sent, Spam, Archive | Trash | others
 - Compose, send (SMTP), reply, reply all, and forward, with attachments
+- Scoped API tokens (Settings → API tokens): one expiring token per scope —
+  send an invoice (fixed From, recipient allowlist, PDF only, idempotency
+  keys), run an optional sync worker from your own crontab, or let an
+  assistant read/organize/draft. The server stores no usable credential:
+  each token seals its identity password under a key derived from itself
 - Markdown composer that formats as you type (see [Composer](#composer)); the
   recipient gets HTML, and the Markdown source is the plain-text part
 - Cc and Bcc (Bcc travels in the SMTP envelope only; it is recorded solely on
@@ -420,6 +425,136 @@ An operator can pin the app to one mail server, one sign-in domain, or both.
   is not ended. The email field shows the first domain as a hint
   (`you@example.com`).
 
+### API tokens, worker sync and assistant API
+
+External automation — a monthly invoice sender, a background sync worker, an
+assistant checking mail — can act on a mailbox without a browser session,
+through **scoped API tokens** created in **Settings → API tokens**. The shape
+is the one Tasssks users know: generate a token, it is shown only once, it is
+listed with its last-used time, it can be revoked, and callers authenticate
+with `Authorization: Bearer <token>` — no session, no CSRF token. The
+differences are deliberate: tokens are **scoped** and **expiring** (never
+full-access forever), creation asks for your current password again, and a
+token never travels in a URL query string (URLs land in logs).
+
+Emmmail stores no usable authentication data on the server, and tokens keep
+that invariant. At creation you choose the credential the token seals: your
+main password, or — recommended — a separate provider identity (e.g. a
+Migadu identity) that is service-limited and revocable on its own. The
+identity is checked against the mail server before anything is stored, then
+encrypted under a key derived from the token secret itself (Argon2id +
+secretbox). The database holds only the token's hash and that ciphertext:
+**token + database together** can decrypt the identity password, either half
+alone cannot. That is why the Settings copy insists on one token per scope,
+a short-ish expiry, and a limited identity. Revoking a token wipes its
+ciphertext immediately. The web server must pass the `Authorization` header
+through to PHP (Apache + PHP-FPM sometimes needs `CGIPassAuth On`).
+
+Create **one token per scope**:
+
+| Scope | Route | What it can do |
+|-------|-------|----------------|
+| `send:invoice` | `POST ?page=apiSend` | Send one fixed-From message to an allowlisted recipient, single PDF attachment, daily cap, idempotency key |
+| `sync` | `POST ?page=apiSync` | One worker sync pass (INBOX + Sent + counts); answers counts/status only, never content |
+| `read` | `GET ?page=apiRead&action=folders\|list\|search\|message` | Assistant read: cache-first, freshness reported, text bodies only |
+| `read:attachments` | `GET ?page=apiRead&action=attachment` | Download one attachment (base64 JSON); separate scope, needs `read` too |
+| `organize` | `POST ?page=apiOrganize` | Mark read/unread, archive, move to an existing folder — never delete |
+| `draft` | `POST ?page=apiDraft` | Append a Markdown draft to Drafts; never sends |
+
+A token may hold several scopes only if you tick several; the safe shape is
+one each. Constraints are set at creation, not per request: send From and
+recipient allowlist, daily limit, attachment cap; read folder allowlist and
+whether live fetch is allowed; whether sync may force past the throttle;
+whether the body-cache key is sealed into the token (sync prefetch and
+cached-body reads — only for an identity you trust like the account itself).
+Every call is rate-limited per token and audited by token/action/result —
+the audit log has no column that could hold a subject, recipient or body.
+Invalid, expired and revoked tokens all answer the same generic
+`401 {"ok":false,"error":"unauthorized"}`; a valid token without the scope
+answers `403 scope_denied`. Auth failures throttle per IP on the same terms
+as login, in a separate bucket so API probing never locks sign-in.
+
+#### send:invoice
+
+The From is fixed, recipients must be on the allowlist, there is no Cc/Bcc,
+the attachment must be a single PDF, and sends are capped per day. Every
+request carries an `idempotency_key` (e.g. an invoice id): it is stamped on
+the message as `X-Emmmail-Idempotency-Key`, claimed in the database before
+SMTP, and searched for in Sent before sending, so a retry after a timeout
+cannot deliver the same message twice. A key whose outcome is genuinely
+unknown (the connection died after `DATA`) is burned rather than retried —
+resolve it by hand in `api_send_log` after checking Sent.
+
+```bash
+curl -X POST 'https://webmail.example.com/?page=apiSend' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"subject":"Invoice 261221#1","body":"Hello,\n\nInvoice attached.",
+       "idempotency_key":"261221#1",
+       "attachment":{"filename":"261221#1 - Client Invoice.pdf",
+                     "content_base64":"<base64 pdf>"}}'
+# {"ok":true,"message_id":"<...>","filed_in_sent":true,"idempotency_key":"261221#1"}
+```
+
+`to` may be omitted only when the allowlist has exactly one address. The
+body is Markdown, rendered like the composer's. Failures answer
+`{"ok":false,"error":"<code>"}` — `unauthorized`, `scope_denied`,
+`recipient_not_allowed`, `invalid_payload`, `invalid_attachment`,
+`attachment_too_large`, `already_sent`, `in_progress`, `outcome_unknown`,
+`rate_limited`, `send_failed`, `mail_unavailable` — with matching HTTP
+statuses and no internal detail.
+
+#### sync worker (optional add-on)
+
+There is no daemon and nothing runs by default. If you want the cache kept
+warm so the UI opens instantly, activate the worker yourself with crontab —
+either the CLI entry (token from the environment or stdin, never argv) or a
+`curl` to `?page=apiSync` with the token in the header from a 0600 file:
+
+```cron
+# CLI worker, token in a 0600 file
+*/5 * * * * EMMMAIL_API_TOKEN=$(cat ~/.emmmail-sync-token) php /path/to/index.php worker
+# or HTTP, same idea
+*/5 * * * * curl -fsS -X POST -H "Authorization: Bearer $(cat ~/.emmmail-sync-token)" 'https://webmail.example.com/?page=apiSync' -H 'Content-Type: application/json' -d '{}'
+```
+
+The CLI worker exits `0` when synced or throttled, `2` on usage errors, `3`
+on auth failure, `4` when another sync holds the lease or the rate limit
+trips, `5` when the mail server is unreachable, and prints one JSON line of
+counts. A per-account lease stops the worker and the UI poll reconciling at
+the same time; whichever loses answers from cache. With a worker running,
+the UI prefers cache over live checks: listings, search and Settings render
+from cache with freshness shown, and only an explicit refresh, a server
+search, a mutation or a send goes live.
+
+Same-host caveat: a token file beside the database weakens the separation —
+one host compromise yields both halves. An external scheduler holding the
+token and calling `apiSync` over HTTPS is stronger.
+
+#### read / organize / draft (assistant API)
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=list&folder=INBOX&p=1&per_page=20&unread=1'
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=search&folder=INBOX&q=invoice'
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=message&folder=INBOX&uid=123'
+```
+
+List and search answer from cache with `source`, `last_sync_ts` and `stale`
+metadata. Live refresh (`live=1`), live full-text search and fetching an
+uncached body happen only when the token was created with live access, and
+the response then says `source: "live"`. Message bodies return as text
+(`has_html` reports an HTML part; raw HTML is never returned) plus
+attachment metadata; reading never marks a message read. `organize` takes
+`{"action":"mark_read|mark_unread|archive|move","folder":"INBOX","uids":[1,2],
+"destination":"Archive"}` (destination only for `move`, and it must already
+exist; the returned `count` is messages acted on — for mark actions the
+underlying batch store does not report per-message failure). `draft` takes `{"to":"…","subject":"…","body":"<markdown>",
+"idempotency_key":"…"}` and appends to Drafts; the key is checked first so
+retries do not stack duplicates. Unknown fields are refused everywhere.
+
 ### Per-account settings
 
 Each account configures its own copy of these (Settings page, stored per user):
@@ -459,8 +594,9 @@ Settings shows the account's storage when the mail server reports it through the
 IMAP QUOTA extension (RFC 2087): a percentage, a bar, and "used of limit". Gmail
 and many Dovecot/Cyrus servers report it. iCloud, Outlook and Yahoo do not
 advertise QUOTA; Migadu's limits are soft and shared across the account, so it
-may not report a per-mailbox figure. There is no "Get storage" or "Clean up
-space" link.
+may not report a per-mailbox figure. A plain Settings render never probes
+the provider: it shows a cache-based estimate with a "Check with your
+provider" link for the live quota figure.
 
 When the server does not report storage, the card shows an approximate total: the
 size of the messages whose headers are already in the local cache. It covers the
@@ -489,13 +625,15 @@ Routing is `index.php?page=<page>`:
   content hash `v=`; no login)
 - `search`, `settings`, `contacts` (JSON autocomplete), `trustSender`
 - `saveOnboarding` (JSON; first-access folder-map onboarding save)
+- `apiSend` (JSON; scoped send API, POST + bearer token, off by default —
+  see Configuration)
 - `sync` (JSON; background header sync, called by the client every minute, when
   the tab becomes visible, and when the sync chip is clicked. A full flag
   reconcile runs at most every five minutes; the rest is one `STATUS`)
 
 ## Database
 
-`emmmail.sqlite` holds nine tables. The schema is versioned with SQLite's
+`emmmail.sqlite` holds fourteen tables. The schema is versioned with SQLite's
 `PRAGMA user_version` and migrated forward automatically on first open; there is
 no down path.
 
@@ -510,9 +648,16 @@ no down path.
 - `message_bodies` — message **bodies**, encrypted (see below)
 - `folder_state` — per-folder sync bookkeeping (UIDVALIDITY, UIDNEXT, counts)
 - `folder_list_cache` — the folder list, so the sidebar needs no IMAP round trip.
-  The folder listings re-read it every 15 minutes; every other page renders the
-  last copy whatever its age, because they have no way to refresh it.
+  Pages render the last copy whatever its age (cache-first); the sync poll
+  and the optional worker refresh it when they already hold a connection.
 - `folder_counts` — the sidebar counters (unseen and total per folder)
+- `api_tokens` — scoped API tokens: secret hash, scopes, constraints, and the
+  mail credential encrypted under a key derived from the token itself
+- `api_send_log` — send idempotency ledger, one row per account + key
+  (`claimed`/`sent`/`failed`/`unknown`)
+- `api_attempts` — API throttle bookkeeping (auth failures, per-token caps)
+- `api_audit_log` — token/action/result audit; no column can hold content
+- `api_sync_leases` — one reconciler per account (UI poll vs worker)
 
 Headers are cached on disk so that list views render without contacting the
 server, and opening a message stores a short plain-text snippet to make local
@@ -591,6 +736,12 @@ suite skips gracefully when no credentials are provided.
 - Session hardening: HTTP-only, SameSite=Strict, secure flag over HTTPS,
   strict mode, and IP binding
 - Login brute-force rate limiting with a sliding window
+- API tokens are scoped and expiring, created in Settings with password
+  re-auth and shown once; the server stores only each token's hash and its
+  credential encrypted under a key derived from the token secret, so the
+  database alone decrypts nothing. Token + database together do — use a
+  service-limited provider identity per token. The `read` scope is
+  mailbox-content access
 - SMTP message-building sanitizes/encodes headers against CRLF and header
   injection
 - Sensitive secrets are never echoed back after login
