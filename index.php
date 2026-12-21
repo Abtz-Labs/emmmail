@@ -261,31 +261,203 @@ function images_allowed(string $sender, bool $onByDefault, string $whitelist): b
 }
 
 /**
- * Is this a third-party URL, i.e. one that leaks a request when rendered?
- * Pure. Protocol-relative counts: '//host/x.png' is as remote as https.
+ * A mail URL as the browser will parse it. Pure.
+ *
+ * Browsers strip leading C0 controls and space, and remove tab/CR/LF anywhere,
+ * before deciding what a URL is -- so `ht<TAB>tps:` is https and
+ * `<C0> javascript:` is script. Checking the raw attribute instead lets the
+ * sender spell a URL one way for us and another for the browser. The
+ * canonical form is also what sanitize_html() emits, so what was checked is
+ * what loads. (libxml would otherwise %-escape an inner tab, turning the
+ * checked https URL back into a relative app URL.)
  */
-function url_is_remote(string $url): bool
+function mail_url_canonical(string $url): string
 {
-  return (bool)preg_match('#^\s*(?:https?:)?//#i', $url);
+  return str_replace(["\t", "\r", "\n"], '', ltrim($url, "\x00..\x20"));
 }
 
 /**
- * Strip remote url(...) references from CSS, counting what went. Pure.
- * The second image channel, live only because sanitize_html() keeps CSS now.
+ * Is this a third-party URL, i.e. one that leaks a request when rendered?
+ * Pure. Protocol-relative counts, and so do the backslash spellings:
+ * browsers resolve '\' as '/' in special-scheme URLs, so 'https:\\host/x'
+ * and '\\host/x' fetch exactly like their slash forms.
+ */
+function url_is_remote(string $url): bool
+{
+  return (bool)preg_match(
+    '#^(?:(?:https?|ftp):[/\\\\]|[/\\\\]{2}|[a-z][a-z0-9+.-]*://)#i',
+    mail_url_canonical($url)
+  );
+}
+
+/**
+ * May this href stay in a message? Pure. A positive allowlist, checked on the
+ * canonical form: web links, mailto:, tel: and in-page anchors. Everything
+ * else goes -- relative and absolute app routes (?page=logout), scheme-
+ * relative and backslash spellings, and every other scheme -- so a sender
+ * link can never point into the app itself.
+ */
+function mail_href_ok(string $url): bool
+{
+  return (bool)preg_match('~^(?:https?://|mailto:|tel:|#)~i', mail_url_canonical($url));
+}
+
+/**
+ * Decode CSS escapes, as the CSS parser does before matching a token. Pure.
+ * '\68ttps' is the identifier 'https'; '\75rl' is the function 'url'.
+ */
+function css_unescape(string $s): string
+{
+  return (string)preg_replace_callback(
+    '/\\\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|(.))/s',
+    function ($m) {
+      if (($m[1] ?? '') !== '') {
+        $cp = (int)hexdec($m[1]);
+        if ($cp === 0 || $cp > 0x10FFFF || ($cp >= 0xD800 && $cp <= 0xDFFF)) {
+          return "\u{FFFD}";
+        }
+        return mb_chr($cp, 'UTF-8');
+      }
+      // A backslash-newline is a line continuation: it vanishes.
+      return ($m[2] ?? '') !== '' ? '' : (string)($m[3] ?? '');
+    },
+    $s
+  );
+}
+
+/**
+ * The end of the CSS string starting at $i (a quote), past its closing quote.
+ * Pure. An unterminated string runs to the end, as it does for the browser.
+ */
+function css_string_end(string $css, int $i): int
+{
+  $quote = $css[$i];
+  $len = strlen($css);
+  for ($i++; $i < $len; $i++) {
+    if ($css[$i] === '\\') {
+      $i++; // an escaped character cannot close the string
+    } elseif ($css[$i] === $quote) {
+      return $i + 1;
+    }
+  }
+  return $len;
+}
+
+/**
+ * The parenthesised part of the CSS function whose '(' is at $open, and the
+ * offset just past it. Pure. Balanced, string- and escape-aware, so
+ * image-set("a)b" 1x) is one token. Unterminated runs to the end.
+ *
+ * @return array{0:string,1:int}
+ */
+function css_function_token(string $css, int $open, string $close = ')'): array
+{
+  $openChar = $css[$open];
+  $len = strlen($css);
+  $depth = 0;
+  for ($i = $open; $i < $len; $i++) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $i = css_string_end($css, $i) - 1;
+    } elseif ($c === '\\') {
+      $i++;
+    } elseif ($c === $openChar) {
+      $depth++;
+    } elseif ($c === $close && --$depth === 0) {
+      return [substr($css, $open, $i - $open + 1), $i + 1];
+    }
+  }
+  return [substr($css, $open), $len];
+}
+
+/**
+ * Strip image references from CSS while remote images are blocked, counting
+ * the remote ones held back for the reader's CTA. Pure.
+ *
+ * The rule is positive, like the src attribute: a url() may stay only when it
+ * is a cid: inline part, which makes no request. Everything else goes --
+ * backslash and relative spellings included, because a relative url()
+ * resolves into the app and opening the message would fire that GET.
+ * image-set()/cross-fade() fetch from a bare string with no url() at all, so
+ * the whole function goes. Names and schemes are compared after CSS
+ * unescaping, or '\75rl(\68ttps://…)' walks straight past a text match.
+ * Relative and other non-remote references are dropped but not counted: they
+ * are not remote images, and counting them would make the CTA offer to load
+ * an app route.
  */
 function css_strip_remote_urls(string $css, int &$blocked): string
 {
-  return (string)preg_replace_callback(
-    '/url\(\s*([\'"]?)([^\'")]+)\1\s*\)/i',
-    function ($m) use (&$blocked) {
-      if (!url_is_remote($m[2])) {
-        return $m[0];
+  $out = '';
+  $len = strlen($css);
+  $i = 0;
+  while ($i < $len) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $end = css_string_end($css, $i);
+      $out .= substr($css, $i, $end - $i);
+      $i = $end;
+      continue;
+    }
+    // sanitize_css() removes @import/@charset/@namespace spelled plainly;
+    // an escaped spelling ('@\69mport') is the same at-rule to the parser.
+    if ($c === '@' && preg_match('/\G@((?:\\\\.|[a-zA-Z0-9_-])+)/s', $css, $m, 0, $i)
+      && in_array(strtolower(css_unescape($m[1])), ['import', 'charset', 'namespace'], true)) {
+      $i += strlen($m[0]);
+      while ($i < $len) {
+        if ($css[$i] === '"' || $css[$i] === "'") {
+          $i = css_string_end($css, $i);
+        } elseif ($css[$i] === ';') {
+          $i++;
+          break;
+        } elseif ($css[$i] === '{') {
+          [, $i] = css_function_token($css, $i, '}');
+          break;
+        } elseif ($css[$i] === '}') {
+          break; // the enclosing rule's close is not ours to eat
+        } else {
+          $i++;
+        }
       }
-      $blocked++;
-      return 'none';
-    },
-    $css
-  );
+      continue;
+    }
+    if ((ctype_alpha($c) || $c === '_' || $c === '-' || $c === '\\' || ord($c) >= 0x80)
+      && preg_match('/\G(?:\\\\.|[a-zA-Z_\x80-\xff-])(?:\\\\.|[a-zA-Z0-9_\x80-\xff-])*/s', $css, $m, 0, $i)) {
+      $ident = $m[0];
+      $after = $i + strlen($ident);
+      $name = strtolower(css_unescape($ident));
+      if (($css[$after] ?? '') === '('
+        && in_array($name, ['url', 'image', 'image-set', '-webkit-image-set', 'cross-fade', '-webkit-cross-fade'], true)) {
+        [$token, $end] = css_function_token($css, $after);
+        if ($name === 'url') {
+          $inner = trim(substr($token, 1, str_ends_with($token, ')') ? -1 : null));
+          if (strlen($inner) >= 2 && ($inner[0] === '"' || $inner[0] === "'")
+            && str_ends_with($inner, $inner[0])) {
+            $inner = substr($inner, 1, -1);
+          }
+          $ref = css_unescape($inner);
+          if (stripos(mail_url_canonical($ref), 'cid:') === 0) {
+            $out .= $ident . $token;
+          } else {
+            if (url_is_remote($inner) || url_is_remote($ref)) {
+              $blocked++;
+            }
+            $out .= 'none';
+          }
+        } else {
+          $blocked++;
+          $out .= 'none';
+        }
+        $i = $end;
+        continue;
+      }
+      $out .= $ident;
+      $i = $after;
+      continue;
+    }
+    $out .= $c;
+    $i++;
+  }
+  return $out;
 }
 
 /**
@@ -475,21 +647,37 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
               continue;
             }
           }
-          if ($name === 'href' || $name === 'src' || $name === 'background') {
-            if (preg_match('#^\s*(javascript|vbscript|data)\s*:#i', (string)$val)) {
+          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
+          // Links are a positive allowlist on the canonical form (see
+          // mail_href_ok()): a relative or backslash href resolves into the
+          // app, and must not survive however the image gate is set.
+          if ($name === 'href' && in_array('href', $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (!mail_href_ok($val)) {
               continue;
             }
           }
-          // Third-party image references are held aside, not dropped: the reader
-          // offers to load them, and width/height stay so the layout holds.
-          if ($blockRemote && ($name === 'src' || $name === 'background') && url_is_remote((string)$val)) {
-            $blocked++;
-            if ($name === 'src') {
-              $attrs['data-blocked-src'] = $val;
+          if (($name === 'src' || $name === 'background') && in_array($name, $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (preg_match('#^(?:javascript|vbscript|data):#i', $val)) {
+              continue;
             }
-            continue;
+            // While blocking, only a cid: inline part may load -- it makes no
+            // request. A remote reference is held aside, not dropped: the
+            // reader offers to load it, and width/height stay so the layout
+            // holds. Anything else (relative app routes, backslash-relative
+            // spellings, other schemes) is dropped outright and not counted,
+            // or the CTA would offer to fire an app GET on "show images".
+            if ($blockRemote && stripos($val, 'cid:') !== 0) {
+              if (url_is_remote($val)) {
+                $blocked++;
+                if ($name === 'src') {
+                  $attrs['data-blocked-src'] = $val;
+                }
+              }
+              continue;
+            }
           }
-          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
           if (in_array($name, $permitted, true)) {
             $attrs[$name] = $val;
           }
@@ -502,13 +690,12 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
           $child->setAttribute($name, $val);
         }
         // A web link opens in a new tab: the frame allows popups that escape the
-        // sandbox. Only a real http(s) URL, checked as saveHTML() writes it:
-        // libxml strips the leading space/tab/CR/LF and %-escapes an inner tab,
-        // so `ht&#9;tps:` goes out as a RELATIVE app URL and must get no target.
-        // Anchors, relative and mailto: links keep their in-frame behaviour.
+        // sandbox. Only a real http(s):// URL gets one -- the href above is
+        // already canonicalised and allowlisted, so this is the URL the
+        // browser will parse. Anchors and mailto:/tel: keep in-frame behaviour.
         if (
           $tag === 'a' && isset($attrs['href'])
-          && preg_match('#^https?://#i', ltrim((string)$attrs['href'], " \t\r\n"))
+          && preg_match('#^https?://#i', (string)$attrs['href'])
         ) {
           $child->setAttribute('target', '_blank');
           $child->setAttribute('rel', 'noopener noreferrer');

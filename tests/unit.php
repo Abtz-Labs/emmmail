@@ -119,11 +119,13 @@ $s = sanitize_html('<a href="https://x.io" target="_top" rel="opener">go</a>');
 assert_not_contains('_top', $s, 'a sender target is never kept');
 assert_not_contains('"opener"', $s, 'a sender rel is never kept');
 assert_contains('target="_blank"', $s, 'the app target replaces it');
-// libxml writes an inner tab as %09, and '%' cannot be in a scheme: to the
-// browser this is a RELATIVE app URL, which must not open an unsandboxed tab.
+// Browsers remove tab/newline from a URL before parsing it, so the href is
+// canonicalised the same way before the allowlist check -- and the canonical
+// form is what goes out. (Left as libxml writes it, ht%09tps: would be a
+// RELATIVE app URL carrying a target.)
 $s = sanitize_html('<a href="ht&#9;tps://x.io">go</a>');
-assert_contains('ht%09tps:', $s, 'libxml escapes the inner tab, as this check assumes');
-assert_not_contains('target=', $s, 'an https link split by a tab is relative and gets no target');
+assert_contains('href="https://x.io"', $s, 'an https link split by a tab is canonicalised to https');
+assert_contains('target="_blank"', $s, 'and opens in a new tab like any other https link');
 $noTarget = [
     '<a href="#sec">x</a>'                     => 'an in-page anchor',
     '<a href=" #sec">x</a>'                    => 'an in-page anchor after a space',
@@ -244,6 +246,126 @@ assert_eq(0, $blocked, 'and nothing is reported as blocked');
 $blocked = 0;
 assert_contains('src="https://ok.example/logo.png"', sanitize_html('<img src="https://ok.example/logo.png">'),
     'blocking is off unless asked for');
+
+group('sanitize_html() remote-image blocking cannot be evaded by spelling');
+
+// Browsers resolve backslashes as slashes in special-scheme URLs, so these
+// are the same tracker as https:// -- a prefix check for '//' missed them.
+foreach ([
+    '<img src="https:\\\\t.example/a.png">' => 'a backslash https src',
+    '<img src="\\\\t.example/a.png">'       => 'a backslash scheme-relative src',
+    '<img src="/\\t.example/a.png">'        => 'a mixed slash/backslash src',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains(' src="', $s, $what . ' does not load while blocking');
+    assert_contains('data-blocked-src=', $s, $what . ' is parked for the CTA');
+    assert_eq(1, $blocked, $what . ' is counted');
+}
+
+// A relative src resolves into the app itself: opening the message would fire
+// an authenticated GET (?page=logout, a download, a mark-read). It is not a
+// remote image, so it is dropped outright -- not parked, not counted, or the
+// "show images" CTA would offer to fire it.
+$blocked = 0;
+$s = sanitize_html('<img src="?page=logout"><img src="logo.png">', true, $blocked);
+assert_not_contains('logout', $s, 'a relative app-route src is dropped while blocking');
+assert_not_contains('logo.png', $s, 'and so is any other relative src');
+assert_eq(0, $blocked, 'relative srcs are not counted as remote images');
+
+// The one src that may load while blocking: an inline cid: part, which makes
+// no request at all.
+$blocked = 0;
+$s = sanitize_html('<img src="cid:logo@x.example">', true, $blocked);
+assert_contains(' src="cid:logo@x.example"', $s, 'a cid: src still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// The legacy background attribute follows the same rule.
+$blocked = 0;
+$s = sanitize_html('<td background="https:\\\\t.example/bg.png">x</td>', true, $blocked);
+assert_not_contains('t.example', $s, 'a backslash background does not load while blocking');
+assert_eq(1, $blocked, 'and is counted');
+$blocked = 0;
+$s = sanitize_html('<td background="?page=logout">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative background is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+// CSS: every url() that is not cid: goes while blocking, however spelled.
+foreach ([
+    '<td style="background:url(https:\\\\t.example/bg.png);color:red">x</td>' => 'a backslash url()',
+    '<td style="background:url(\\\\t.example/bg.png);color:red">x</td>'       => 'a scheme-relative backslash url()',
+    '<td style="background:\\75rl(https://t.example/bg.png);color:red">x</td>' => 'an escaped url() name',
+    '<td style="background:url(\\68ttps://t.example/bg.png);color:red">x</td>' => 'an escaped url() scheme',
+    '<td style="background:image-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'image-set() with a string',
+    '<td style="background:-webkit-image-set(url(https://t.example/bg.png) 1x);color:red">x</td>' => '-webkit-image-set()',
+    '<td style="background:\\69mage-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'an escaped image-set() name',
+    '<td style="background:cross-fade(url(https://t.example/a.png),url(https://t.example/b.png),50%);color:red">x</td>' => 'cross-fade()',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains('t.example', $s, $what . ' does not load while blocking');
+    assert_contains('color:red', $s, $what . ' leaves the rest of the style intact');
+    assert_eq(1, $blocked, $what . ' is counted once');
+}
+$blocked = 0;
+$s = sanitize_html('<style>.a{background:image-set("https://t.example/bg.png" 1x);color:red}</style>', true, $blocked);
+assert_not_contains('t.example', $s, 'image-set() inside a style block does not load while blocking');
+assert_contains('color:red', $s, 'and the block survives');
+assert_eq(1, $blocked, 'and is counted');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(?page=logout);color:red">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative CSS url() is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(cid:logo@x.example);color:red">x</td>', true, $blocked);
+assert_contains('url(cid:logo@x.example)', $s, 'a cid: CSS url() still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// With the gate open, allowed images behave exactly as before, image-set and
+// backslash spellings included.
+$blocked = 0;
+$s = sanitize_html('<img src="https:\\\\ok.example/logo.png">'
+    . '<td style="background:image-set(&quot;https://ok.example/bg.png&quot; 1x)">y</td>', false, $blocked);
+assert_contains('ok.example/logo.png', $s, 'an allowed message loads a backslash-spelled image');
+assert_contains('ok.example/bg.png', $s, 'and an image-set() one');
+assert_eq(0, $blocked, 'and nothing is reported as blocked');
+
+group('sanitize_html() hrefs are a positive allowlist');
+
+// Only https?://, mailto:, tel: and # may stay. Everything else -- relative
+// app routes, scheme-relative and backslash spellings, other schemes -- is
+// dropped, so a sender link can never point into the app.
+foreach ([
+    '<a href="https://x.io/a">x</a>'  => 'https://x.io/a',
+    '<a href="http://x.io/a">x</a>'   => 'http://x.io/a',
+    '<a href="mailto:a@x.io">x</a>'   => 'mailto:a@x.io',
+    '<a href="tel:+81300000000">x</a>' => 'tel:+81300000000',
+    '<a href="#sec">x</a>'            => '#sec',
+] as $in => $href) {
+    assert_contains('href="' . $href . '"', sanitize_html($in), $href . ' is kept');
+}
+foreach ([
+    '<a href="?page=logout">x</a>'        => 'a relative app route',
+    '<a href="/?page=logout">x</a>'       => 'an absolute app route',
+    '<a href="//x.io/a">x</a>'            => 'a scheme-relative href',
+    '<a href="\\\\x.io/a">x</a>'          => 'a backslash scheme-relative href',
+    '<a href="https:\\\\x.io/a">x</a>'    => 'a backslash https href',
+    '<a href="ftp://x.io/a">x</a>'        => 'an ftp href',
+    '<a href="data:text/html,x">x</a>'    => 'a data href',
+    '<a href="jav&#9;ascript:alert(1)">x</a>' => 'javascript: split by a tab',
+    '<a href="">x</a>'                    => 'an empty href',
+] as $in => $what) {
+    $s = sanitize_html($in);
+    assert_not_contains('href=', $s, $what . ' is dropped');
+    assert_contains('>x</a>', $s, $what . ' keeps its link text');
+}
+// Leading C0/space is stripped before the check, as browsers strip it.
+// (The &#1; entity spelling never reaches us: libxml drops the attribute.)
+$s = sanitize_html('<a href="' . "\x01 https://x.io/a" . '">x</a>');
+assert_contains('href="https://x.io/a"', $s, 'leading C0/space does not hide an https href');
+assert_contains('target="_blank"', $s, 'which still opens in a new tab');
 
 group('sanitize_html() still scrubs the dangerous parts of CSS');
 
