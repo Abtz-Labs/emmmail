@@ -7,6 +7,14 @@
  * Tier 2: SQLite model tests against a throwaway database.
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 require_once __DIR__ . '/_harness.php';
 test_suite('unit');
 
@@ -111,11 +119,13 @@ $s = sanitize_html('<a href="https://x.io" target="_top" rel="opener">go</a>');
 assert_not_contains('_top', $s, 'a sender target is never kept');
 assert_not_contains('"opener"', $s, 'a sender rel is never kept');
 assert_contains('target="_blank"', $s, 'the app target replaces it');
-// libxml writes an inner tab as %09, and '%' cannot be in a scheme: to the
-// browser this is a RELATIVE app URL, which must not open an unsandboxed tab.
+// Browsers remove tab/newline from a URL before parsing it, so the href is
+// canonicalised the same way before the allowlist check -- and the canonical
+// form is what goes out. (Left as libxml writes it, ht%09tps: would be a
+// RELATIVE app URL carrying a target.)
 $s = sanitize_html('<a href="ht&#9;tps://x.io">go</a>');
-assert_contains('ht%09tps:', $s, 'libxml escapes the inner tab, as this check assumes');
-assert_not_contains('target=', $s, 'an https link split by a tab is relative and gets no target');
+assert_contains('href="https://x.io"', $s, 'an https link split by a tab is canonicalised to https');
+assert_contains('target="_blank"', $s, 'and opens in a new tab like any other https link');
 $noTarget = [
     '<a href="#sec">x</a>'                     => 'an in-page anchor',
     '<a href=" #sec">x</a>'                    => 'an in-page anchor after a space',
@@ -237,6 +247,126 @@ $blocked = 0;
 assert_contains('src="https://ok.example/logo.png"', sanitize_html('<img src="https://ok.example/logo.png">'),
     'blocking is off unless asked for');
 
+group('sanitize_html() remote-image blocking cannot be evaded by spelling');
+
+// Browsers resolve backslashes as slashes in special-scheme URLs, so these
+// are the same tracker as https:// -- a prefix check for '//' missed them.
+foreach ([
+    '<img src="https:\\\\t.example/a.png">' => 'a backslash https src',
+    '<img src="\\\\t.example/a.png">'       => 'a backslash scheme-relative src',
+    '<img src="/\\t.example/a.png">'        => 'a mixed slash/backslash src',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains(' src="', $s, $what . ' does not load while blocking');
+    assert_contains('data-blocked-src=', $s, $what . ' is parked for the CTA');
+    assert_eq(1, $blocked, $what . ' is counted');
+}
+
+// A relative src resolves into the app itself: opening the message would fire
+// an authenticated GET (?page=logout, a download, a mark-read). It is not a
+// remote image, so it is dropped outright -- not parked, not counted, or the
+// "show images" CTA would offer to fire it.
+$blocked = 0;
+$s = sanitize_html('<img src="?page=logout"><img src="logo.png">', true, $blocked);
+assert_not_contains('logout', $s, 'a relative app-route src is dropped while blocking');
+assert_not_contains('logo.png', $s, 'and so is any other relative src');
+assert_eq(0, $blocked, 'relative srcs are not counted as remote images');
+
+// The one src that may load while blocking: an inline cid: part, which makes
+// no request at all.
+$blocked = 0;
+$s = sanitize_html('<img src="cid:logo@x.example">', true, $blocked);
+assert_contains(' src="cid:logo@x.example"', $s, 'a cid: src still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// The legacy background attribute follows the same rule.
+$blocked = 0;
+$s = sanitize_html('<td background="https:\\\\t.example/bg.png">x</td>', true, $blocked);
+assert_not_contains('t.example', $s, 'a backslash background does not load while blocking');
+assert_eq(1, $blocked, 'and is counted');
+$blocked = 0;
+$s = sanitize_html('<td background="?page=logout">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative background is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+// CSS: every url() that is not cid: goes while blocking, however spelled.
+foreach ([
+    '<td style="background:url(https:\\\\t.example/bg.png);color:red">x</td>' => 'a backslash url()',
+    '<td style="background:url(\\\\t.example/bg.png);color:red">x</td>'       => 'a scheme-relative backslash url()',
+    '<td style="background:\\75rl(https://t.example/bg.png);color:red">x</td>' => 'an escaped url() name',
+    '<td style="background:url(\\68ttps://t.example/bg.png);color:red">x</td>' => 'an escaped url() scheme',
+    '<td style="background:image-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'image-set() with a string',
+    '<td style="background:-webkit-image-set(url(https://t.example/bg.png) 1x);color:red">x</td>' => '-webkit-image-set()',
+    '<td style="background:\\69mage-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'an escaped image-set() name',
+    '<td style="background:cross-fade(url(https://t.example/a.png),url(https://t.example/b.png),50%);color:red">x</td>' => 'cross-fade()',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains('t.example', $s, $what . ' does not load while blocking');
+    assert_contains('color:red', $s, $what . ' leaves the rest of the style intact');
+    assert_eq(1, $blocked, $what . ' is counted once');
+}
+$blocked = 0;
+$s = sanitize_html('<style>.a{background:image-set("https://t.example/bg.png" 1x);color:red}</style>', true, $blocked);
+assert_not_contains('t.example', $s, 'image-set() inside a style block does not load while blocking');
+assert_contains('color:red', $s, 'and the block survives');
+assert_eq(1, $blocked, 'and is counted');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(?page=logout);color:red">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative CSS url() is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(cid:logo@x.example);color:red">x</td>', true, $blocked);
+assert_contains('url(cid:logo@x.example)', $s, 'a cid: CSS url() still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// With the gate open, allowed images behave exactly as before, image-set and
+// backslash spellings included.
+$blocked = 0;
+$s = sanitize_html('<img src="https:\\\\ok.example/logo.png">'
+    . '<td style="background:image-set(&quot;https://ok.example/bg.png&quot; 1x)">y</td>', false, $blocked);
+assert_contains('ok.example/logo.png', $s, 'an allowed message loads a backslash-spelled image');
+assert_contains('ok.example/bg.png', $s, 'and an image-set() one');
+assert_eq(0, $blocked, 'and nothing is reported as blocked');
+
+group('sanitize_html() hrefs are a positive allowlist');
+
+// Only https?://, mailto:, tel: and # may stay. Everything else -- relative
+// app routes, scheme-relative and backslash spellings, other schemes -- is
+// dropped, so a sender link can never point into the app.
+foreach ([
+    '<a href="https://x.io/a">x</a>'  => 'https://x.io/a',
+    '<a href="http://x.io/a">x</a>'   => 'http://x.io/a',
+    '<a href="mailto:a@x.io">x</a>'   => 'mailto:a@x.io',
+    '<a href="tel:+81300000000">x</a>' => 'tel:+81300000000',
+    '<a href="#sec">x</a>'            => '#sec',
+] as $in => $href) {
+    assert_contains('href="' . $href . '"', sanitize_html($in), $href . ' is kept');
+}
+foreach ([
+    '<a href="?page=logout">x</a>'        => 'a relative app route',
+    '<a href="/?page=logout">x</a>'       => 'an absolute app route',
+    '<a href="//x.io/a">x</a>'            => 'a scheme-relative href',
+    '<a href="\\\\x.io/a">x</a>'          => 'a backslash scheme-relative href',
+    '<a href="https:\\\\x.io/a">x</a>'    => 'a backslash https href',
+    '<a href="ftp://x.io/a">x</a>'        => 'an ftp href',
+    '<a href="data:text/html,x">x</a>'    => 'a data href',
+    '<a href="jav&#9;ascript:alert(1)">x</a>' => 'javascript: split by a tab',
+    '<a href="">x</a>'                    => 'an empty href',
+] as $in => $what) {
+    $s = sanitize_html($in);
+    assert_not_contains('href=', $s, $what . ' is dropped');
+    assert_contains('>x</a>', $s, $what . ' keeps its link text');
+}
+// Leading C0/space is stripped before the check, as browsers strip it.
+// (The &#1; entity spelling never reaches us: libxml drops the attribute.)
+$s = sanitize_html('<a href="' . "\x01 https://x.io/a" . '">x</a>');
+assert_contains('href="https://x.io/a"', $s, 'leading C0/space does not hide an https href');
+assert_contains('target="_blank"', $s, 'which still opens in a new tab');
+
 group('sanitize_html() still scrubs the dangerous parts of CSS');
 
 $s = sanitize_html('<p style="width:1px;background:url(javascript:alert(1))">x</p>');
@@ -343,6 +473,48 @@ assert_eq($pass, session_decrypt($stored), 'decrypt round-trips to original pass
 $tampered = strtr(substr($stored, 0, (int)(strlen($stored) / 2) - 1), ['A' => 'B']) . substr($stored, (int)(strlen($stored) / 2));
 assert_not_contains($pass, session_decrypt($tampered), 'tampered ciphertext does not reveal plaintext');
 
+// No base64-plaintext fallback: without libsodium the password must not be
+// stored recoverably, and a legacy plaintext value must not decrypt back.
+// (Sodium is present here, so the missing-extension branch is pinned by
+// source, the house style for what no harness can remove.)
+assert_eq('', session_decrypt(base64_encode($pass)), 'a base64 plaintext value does not decrypt');
+$fnSrc = function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+};
+assert_not_contains('base64_encode($plain)', $fnSrc('session_encrypt'),
+    'session_encrypt() has no plaintext fallback without sodium');
+assert_contains("function_exists('sodium_crypto_secretbox')", $fnSrc('session_encrypt'),
+    'session_encrypt() checks for sodium before encrypting');
+assert_contains("function_exists('sodium_crypto_secretbox_open')", $fnSrc('session_decrypt'),
+    'session_decrypt() checks for sodium before decrypting');
+
+group('login_session_reset(): nothing pre-auth survives a login');
+
+// A planted or merely stale pre-auth session must not carry into the
+// authenticated one: a queued undo-send would flush as the victim, a
+// forward source or folder map would belong to whoever was here before, and
+// the CSRF secret must rotate with the privilege change.
+$sessionBefore = $_SESSION;
+$_SESSION = [
+    'undo_queue' => ['tok' => ['to' => 'victim@example.com']],
+    'forward_src' => ['uid' => 1, 'folder' => 'INBOX', 'parts' => []],
+    'detected_folder_map' => ['trash' => 'Trash'],
+    'sent_compose_ids' => ['abc'],
+    'flash' => ['error' => 'stale'],
+];
+$oldCsrf = csrf_page_token();
+login_session_reset();
+foreach (['undo_queue', 'forward_src', 'detected_folder_map', 'sent_compose_ids', 'flash'] as $key) {
+    assert_false(isset($_SESSION[$key]), $key . ' does not survive login');
+}
+$newCsrf = csrf_page_token();
+assert_true($newCsrf !== $oldCsrf, 'a fresh CSRF token is minted at login');
+assert_true(csrf_verify($newCsrf), 'the fresh CSRF token verifies');
+assert_false(csrf_verify($oldCsrf), 'the pre-auth CSRF token no longer verifies');
+$_SESSION = $sessionBefore;
+
 // Sanitizer blocks interactive/embedded tags whose text may be reused
 $s = sanitize_html('<form action="https://evil.com"><input name="x"></form><p>hi</p>');
 assert_not_contains('<form', $s, 'form tag stripped');
@@ -367,8 +539,82 @@ assert_eq(8, rate_limit_sleep_seconds(4), '4 failures -> 8s');
 assert_eq(16, rate_limit_sleep_seconds(5), '5 failures -> 16s');
 assert_eq(60, rate_limit_sleep_seconds(10), 'capped at 60s for many failures');
 
+// ---------------------------------------------------------- client_ip() ---+
+group('client_ip(): forwarding headers need a trusted proxy');
+
+$clientIpServer = $_SERVER;
+$clientIpEnv = function (?string $proxies, array $server): string {
+    if ($proxies === null) {
+        putenv('EMMMAIL_TRUSTED_PROXIES');
+    } else {
+        putenv('EMMMAIL_TRUSTED_PROXIES=' . $proxies);
+    }
+    $_SERVER = $server;
+    return client_ip();
+};
+
+// No trusted proxies configured: the headers are attacker input, ignored.
+assert_eq('203.0.113.7', $clientIpEnv(null, [
+    'REMOTE_ADDR' => '203.0.113.7',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+    'HTTP_CLIENT_IP' => '198.51.100.2',
+]), 'untrusted peer: X-Forwarded-For and Client-IP are ignored');
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '203.0.113.7',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+]), 'peer outside the trusted range: header still ignored');
+assert_eq('0.0.0.0', $clientIpEnv(null, [
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
+]), 'no REMOTE_ADDR: header alone never becomes the client IP');
+assert_eq('0.0.0.0', $clientIpEnv(null, ['REMOTE_ADDR' => 'not-an-ip']),
+    'a malformed REMOTE_ADDR falls back to 0.0.0.0');
+
+// Behind a trusted proxy the rightmost untrusted hop is the client: a
+// spoofed entry the client prepended sits left of its real address.
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_X_FORWARDED_FOR' => '198.51.100.1, 203.0.113.7',
+]), 'trusted proxy: spoofed left entry ignored, real client wins');
+assert_eq('203.0.113.7', $clientIpEnv('10.0.0.0/8, 192.168.0.0/16', [
+    'REMOTE_ADDR' => '10.0.0.2',
+    'HTTP_X_FORWARDED_FOR' => '203.0.113.7, 192.168.1.1, 10.0.0.1',
+]), 'CIDR ranges: trusted hops are walked past right to left');
+assert_eq('10.0.0.9', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '10.0.0.2',
+    'HTTP_X_FORWARDED_FOR' => '10.0.0.9, 10.0.0.1',
+]), 'every hop trusted: the leftmost hop is the client');
+assert_eq('10.0.0.1', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_CLIENT_IP' => '198.51.100.2',
+]), 'Client-IP is never honored, even from a trusted proxy');
+assert_eq('10.0.0.1', $clientIpEnv('10.0.0.1', [
+    'REMOTE_ADDR' => '10.0.0.1',
+    'HTTP_X_FORWARDED_FOR' => 'garbage, 203.0.113.7',
+]), 'a malformed hop breaks the chain: fall back to the peer');
+assert_eq('2001:db8::7', $clientIpEnv('2001:db8:ffff::/48', [
+    'REMOTE_ADDR' => '2001:db8:ffff::1',
+    'HTTP_X_FORWARDED_FOR' => '2001:db8::7',
+]), 'IPv6 proxy CIDR is honored');
+assert_eq('2001:db8:ffff::1', $clientIpEnv('10.0.0.0/8', [
+    'REMOTE_ADDR' => '2001:db8:ffff::1',
+    'HTTP_X_FORWARDED_FOR' => '2001:db8::7',
+]), 'an IPv4 trusted range never matches an IPv6 peer');
+assert_false(ip_is_trusted_proxy('10.0.0.1', ['10.0.0.0/33']),
+    'an out-of-range CIDR prefix never matches');
+assert_false(ip_is_trusted_proxy('10.0.0.1', ['nonsense']),
+    'a malformed trusted-proxy entry never matches');
+assert_not_contains('HTTP_CLIENT_IP', (string)file_get_contents(__DIR__ . '/../index.php'),
+    'index.php never reads the Client-IP header');
+
+putenv('EMMMAIL_TRUSTED_PROXIES');
+$_SERVER = $clientIpServer;
+
 // ------------------------------------------------- resolve_mail_config ---+
 group('resolve_mail_config()');
+
+// Custom/domain-derived hosts are SSRF-checked (group below); a fake resolver
+// keeps these hermetic instead of doing real DNS for example.org.
+$publicResolver = fn(string $host): array => ['93.184.216.34'];
 
 $cfg = resolve_mail_config(['preset' => 'gmail'], 'x@gmail.com');
 assert_eq('imap.gmail.com', $cfg['imap']['server'], 'gmail preset -> imap server');
@@ -380,22 +626,257 @@ assert_eq('tls', $cfg['smtp']['enc'], 'gmail preset -> smtp encryption');
 
 $cfg = resolve_mail_config(['preset' => 'custom',
     'imap_server' => 'imap.example.org', 'imap_port' => '143', 'imap_enc' => 'tls',
-    'smtp_server' => 'smtp.example.org', 'smtp_port' => '2525', 'smtp_enc' => 'tls'], 'me@example.org');
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '465', 'smtp_enc' => 'tls'], 'me@example.org', $publicResolver);
 assert_eq('imap.example.org', $cfg['imap']['server'], 'custom imap server');
 assert_eq(143, $cfg['imap']['port'], 'custom imap port');
 assert_eq('tls', $cfg['imap']['enc'], 'custom imap encryption');
 assert_eq('smtp.example.org', $cfg['smtp']['server'], 'custom smtp server');
-assert_eq(2525, $cfg['smtp']['port'], 'custom smtp port');
+assert_eq(465, $cfg['smtp']['port'], 'custom smtp port');
+assert_eq('', $cfg['error'], 'a public custom config on standard ports is accepted');
 
-$cfg = resolve_mail_config([], 'me@example.org');
+$cfg = resolve_mail_config([], 'me@example.org', $publicResolver);
 assert_eq('example.org', $cfg['imap']['server'], 'blank config -> domain imap server');
 assert_eq('example.org', $cfg['smtp']['server'], 'blank config -> domain smtp server');
 
-$cfg = resolve_mail_config(['preset' => 'bogus'], 'me@example.org');
+$cfg = resolve_mail_config(['preset' => 'bogus'], 'me@example.org', $publicResolver);
 assert_eq('example.org', $cfg['imap']['server'], 'unknown preset -> falls back to domain');
 
-$cfg = resolve_mail_config(['preset' => 'custom', 'imap_server' => 'imap.x.com'], 'me@example.org');
+$cfg = resolve_mail_config(['preset' => 'custom', 'imap_server' => 'imap.x.com'], 'me@example.org', $publicResolver);
 assert_true($cfg['smtp']['server'] !== '', 'custom imap-only still resolves smtp fallback');
+
+// ------------------------------------------- transport encryption -------+
+group('transport encryption allowlists fail closed');
+
+// The encryption value used to reach c-client's mailbox spec raw, so a posted
+// 'ssl/novalidate-cert' switched certificate verification off and 'notls'
+// sent the LOGIN in plaintext; on SMTP anything but exact 'tls' plus an
+// advertised STARTTLS fell through to plaintext AUTH. Only allowlisted
+// values survive now; anything else falls back to the secure default.
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+assert_eq('ssl', normalize_imap_encryption('ssl'), 'imap ssl is allowed');
+assert_eq('tls', normalize_imap_encryption(' TLS '), 'imap tls is allowed, case/space-insensitive');
+assert_eq('ssl', normalize_imap_encryption('ssl/novalidate-cert'), 'a novalidate-cert suffix is refused, not interpolated');
+assert_eq('ssl', normalize_imap_encryption('notls'), 'imap plaintext is refused without the operator opt-in');
+assert_eq('ssl', normalize_imap_encryption('bogus'), 'a bogus imap value falls back to the secure default');
+assert_eq('ssl', normalize_imap_encryption(''), 'a blank imap value falls back to the secure default');
+assert_eq('tls', normalize_smtp_encryption('tls'), 'smtp tls (STARTTLS) is allowed');
+assert_eq('ssl', normalize_smtp_encryption('SSL'), 'smtp ssl (implicit TLS) is allowed');
+assert_eq('tls', normalize_smtp_encryption('notls'), 'smtp plaintext is never allowed');
+assert_eq('tls', normalize_smtp_encryption('bogus'), 'a bogus smtp value falls back to the secure default');
+assert_eq('tls', normalize_smtp_encryption(''), 'a blank smtp value falls back to the secure default');
+
+putenv('EMMMAIL_ALLOW_PLAINTEXT=1');
+assert_true(mail_plaintext_allowed(), 'EMMMAIL_ALLOW_PLAINTEXT=1 is the plaintext opt-in');
+assert_eq('notls', normalize_imap_encryption('notls'), 'imap plaintext only with the operator opt-in');
+assert_eq('tls', normalize_smtp_encryption('notls'), 'the opt-in does not open plaintext SMTP');
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+assert_false(mail_plaintext_allowed(), 'no opt-in -> no plaintext');
+
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_port' => '993', 'imap_enc' => 'ssl/novalidate-cert',
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '465', 'smtp_enc' => 'ssl'], 'me@example.org', $publicResolver);
+assert_eq('ssl', $cfg['imap']['enc'], 'posted imap_enc cannot smuggle c-client flags');
+assert_eq('ssl', $cfg['smtp']['enc'], 'posted smtp ssl is kept for implicit TLS');
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_enc' => 'notls',
+    'smtp_server' => 'smtp.example.org', 'smtp_enc' => 'notls'], 'me@example.org', $publicResolver);
+assert_eq('ssl', $cfg['imap']['enc'], 'posted imap notls falls back without the opt-in');
+assert_eq('tls', $cfg['smtp']['enc'], 'posted smtp notls falls back to STARTTLS');
+
+// The login form must not offer what the server will refuse, and must offer
+// implicit TLS for SMTP now that smtp_connect() speaks it.
+$loginEnc = view_login(str_repeat('0', 64));
+assert_not_contains('<option value="notls"', $loginEnc, 'login: no plaintext IMAP option without the opt-in');
+assert_contains('<option value="ssl"', $loginEnc, 'login: implicit TLS is offered');
+putenv('EMMMAIL_ALLOW_PLAINTEXT=1');
+assert_contains('<option value="notls"', view_login(str_repeat('0', 64)),
+    'login: plaintext IMAP appears only with the opt-in');
+putenv('EMMMAIL_ALLOW_PLAINTEXT');
+
+// Defense in depth at the socket, for stored/session values that never went
+// through resolve_mail_config(). Source guards: no harness here can open a
+// real TLS IMAP session, and the ordering is the invariant.
+$ctorSrc = (function (): string {
+    $r = new ReflectionMethod('MailImap', '__construct');
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})();
+assert_true(strpos($ctorSrc, 'normalize_imap_encryption($encryption)') !== false
+    && strpos($ctorSrc, 'normalize_imap_encryption($encryption)') < strpos($ctorSrc, '$this->serverPrefix'),
+    'MailImap normalizes the encryption before it reaches the mailbox spec');
+
+$smtpSrc = (function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})('smtp_connect');
+assert_true(strpos($smtpSrc, 'normalize_smtp_encryption($encryption)') !== false
+    && strpos($smtpSrc, 'normalize_smtp_encryption($encryption)') < strpos($smtpSrc, 'stream_socket_client'),
+    'smtp_connect() normalizes the encryption before connecting');
+assert_contains("'ssl://'", $smtpSrc, "smtp 'ssl' connects with implicit TLS");
+assert_true(strpos($smtpSrc, 'does not advertise STARTTLS') !== false
+    && strpos($smtpSrc, 'does not advertise STARTTLS') < strpos($smtpSrc, 'AUTH PLAIN'),
+    'a missing STARTTLS advertisement refuses before AUTH');
+
+// And on the wire: a stub SMTP server that offers AUTH but no STARTTLS (or
+// refuses the upgrade) must never see credentials, whatever was posted.
+$smtpStubFile = sys_get_temp_dir() . '/emmmail_test_smtp_stub.php';
+file_put_contents($smtpStubFile, <<<'STUB'
+<?php
+[$port, $log, $mode] = [(int)$argv[1], $argv[2], $argv[3]];
+$srv = stream_socket_server("tcp://127.0.0.1:$port", $e, $m);
+if (!$srv) exit(1);
+file_put_contents($log . '.ready', '1');
+$conn = @stream_socket_accept($srv, 10);
+if (!$conn) exit(1);
+stream_set_timeout($conn, 5);
+fwrite($conn, "220 stub.example ESMTP\r\n");
+while (($line = fgets($conn, 515)) !== false) {
+    file_put_contents($log, $line, FILE_APPEND);
+    $cmd = strtoupper(trim($line));
+    if (strpos($cmd, 'EHLO') === 0) {
+        fwrite($conn, $mode === 'refused'
+            ? "250-stub.example\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n"
+            : "250-stub.example\r\n250 AUTH PLAIN LOGIN\r\n");
+    } elseif ($cmd === 'STARTTLS') {
+        fwrite($conn, "454 TLS not available\r\n");
+    } elseif (strpos($cmd, 'AUTH') === 0) {
+        fwrite($conn, "235 Authentication successful\r\n");
+    } elseif ($cmd === 'QUIT') {
+        fwrite($conn, "221 Bye\r\n");
+        break;
+    } else {
+        fwrite($conn, "250 OK\r\n");
+    }
+}
+fclose($conn);
+fclose($srv);
+STUB);
+$smtpStubRun = function (string $mode, string $enc) use ($smtpStubFile): array {
+    $port = 0;
+    for ($p = 14600; $p < 14700; $p++) {
+        $probe = @stream_socket_server("tcp://127.0.0.1:$p", $e, $m);
+        if ($probe) { fclose($probe); $port = $p; break; }
+    }
+    $log = sys_get_temp_dir() . '/emmmail_test_smtp_' . $mode . '_' . $enc . '.log';
+    @unlink($log);
+    @unlink($log . '.ready');
+    $proc = proc_open([PHP_BINARY, $smtpStubFile, (string)$port, $log, $mode],
+        [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    for ($i = 0; $i < 100 && !file_exists($log . '.ready'); $i++) usleep(20000);
+    $err = null;
+    $conn = smtp_connect('127.0.0.1', $port, 'u@example.org', 'secret', $err, $enc);
+    if (is_resource($conn)) fclose($conn);
+    proc_close($proc);
+    $seen = (string)@file_get_contents($log);
+    @unlink($log);
+    @unlink($log . '.ready');
+    return [$conn, (string)$err, $seen];
+};
+[$conn, $err, $seen] = $smtpStubRun('nostarttls', 'tls');
+assert_eq(null, $conn, 'smtp tls without advertised STARTTLS fails closed');
+assert_contains('STARTTLS', $err, 'and says why');
+assert_not_contains('AUTH', $seen, 'no credentials reach a plaintext-only server');
+[$conn, $err, $seen] = $smtpStubRun('nostarttls', 'bogus');
+assert_eq(null, $conn, 'a bogus smtp encryption also fails closed, never plaintext AUTH');
+assert_not_contains('AUTH', $seen, 'no credentials on a bogus encryption value either');
+[$conn, $err, $seen] = $smtpStubRun('refused', 'tls');
+assert_eq(null, $conn, 'a refused STARTTLS upgrade fails closed');
+assert_not_contains('AUTH', $seen, 'no credentials after a refused upgrade');
+@unlink($smtpStubFile);
+
+// ------------------------------------------------------ SSRF guard ------+
+group('SSRF guard: custom mail hosts must be public, on standard ports');
+
+// Before authentication the custom fields (and the domain-derived fallback)
+// named any host:port, and the login error echoed host/errno/banner back:
+// an internal port scan with an oracle. Now only public addresses on
+// standard mail ports may be connected to, unless the operator opts into
+// private hosts for a LAN server. Presets and the server lock are
+// operator-chosen and exempt.
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS');
+foreach (['93.184.216.34', '8.8.8.8', '1.1.1.1', '172.15.0.1', '172.32.0.1',
+          '100.128.0.1', '2606:4700:4700::1111', '::ffff:8.8.8.8'] as $ip) {
+    assert_true(ip_is_public($ip), "$ip is public");
+}
+foreach (['127.0.0.1', '127.5.0.1', '10.0.0.5', '172.16.0.1', '172.31.255.255',
+          '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+          '192.0.2.1', '198.51.100.1', '203.0.113.1', '198.18.0.1',
+          '224.0.0.1', '240.0.0.1', '255.255.255.255',
+          '::1', '::', 'fe80::1', 'fc00::1', 'fd12::1', 'ff02::1',
+          '2001:db8::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
+          '64:ff9b::a9fe:a9fe', 'not-an-ip', ''] as $ip) {
+    assert_false(ip_is_public($ip), ($ip === '' ? '(empty)' : $ip) . ' is not public');
+}
+
+assert_false(mail_host_is_public('127.0.0.1'), 'a loopback literal is refused');
+assert_false(mail_host_is_public('[::1]'), 'a bracketed loopback literal is refused');
+assert_false(mail_host_is_public('localhost'), 'localhost is refused');
+assert_false(mail_host_is_public('mail.localhost'), 'a .localhost name is refused');
+assert_true(mail_host_is_public('8.8.8.8'), 'a public literal is allowed');
+assert_true(mail_host_is_public('imap.example.org', $publicResolver), 'a name resolving public is allowed');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => ['93.184.216.34', '10.0.0.1']),
+    'one private answer among public ones refuses the name');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => ['fd00::1']),
+    'a private AAAA answer refuses the name');
+assert_false(mail_host_is_public('imap.example.org', fn($h) => []),
+    'an unresolvable name fails closed');
+
+$custom = fn(array $over): array => resolve_mail_config(array_merge([
+    'preset' => 'custom',
+    'imap_server' => 'imap.example.org', 'imap_port' => '993',
+    'smtp_server' => 'smtp.example.org', 'smtp_port' => '587',
+], $over), 'me@example.org', $publicResolver);
+assert_eq('', $custom([])['error'], 'public hosts on 993/587 are accepted');
+foreach ([143] as $port) {
+    assert_eq('', $custom(['imap_port' => (string)$port])['error'], "imap port $port is allowed");
+}
+foreach ([465, 25] as $port) {
+    assert_eq('', $custom(['smtp_port' => (string)$port])['error'], "smtp port $port is allowed");
+}
+assert_true($custom(['imap_server' => '127.0.0.1'])['error'] !== '', 'custom imap loopback is refused');
+assert_true($custom(['smtp_server' => '169.254.169.254'])['error'] !== '', 'custom smtp metadata address is refused');
+assert_true($custom(['imap_server' => '192.168.1.10'])['error'] !== '', 'custom imap LAN address is refused by default');
+assert_true($custom(['imap_port' => '22'])['error'] !== '', 'custom imap on a non-mail port is refused');
+assert_true($custom(['smtp_port' => '2525'])['error'] !== '', 'custom smtp on a non-standard port is refused');
+assert_true($custom(['smtp_port' => '0'])['error'] !== '', 'a zero port is refused');
+assert_true(resolve_mail_config([], 'me@evil.example', fn($h) => ['10.0.0.1'])['error'] !== '',
+    'the domain-derived fallback is checked too');
+
+// Operator-chosen hosts are exempt: a preset never resolves through the
+// guard, and the server lock may legitimately point at a LAN server.
+$cfg = resolve_mail_config(['preset' => 'gmail'], 'x@gmail.com', fn($h) => ['127.0.0.1']);
+assert_eq('', $cfg['error'], 'a preset is exempt from the SSRF guard');
+
+// The LAN opt-in lifts both the address and the port restriction.
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1');
+assert_true(mail_private_hosts_allowed(), 'EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1 is the opt-in');
+$cfg = resolve_mail_config(['preset' => 'custom',
+    'imap_server' => '192.168.1.10', 'imap_port' => '1143',
+    'smtp_server' => '192.168.1.10', 'smtp_port' => '2525'], 'me@example.org', $publicResolver);
+assert_eq('', $cfg['error'], 'with the opt-in, a LAN server on non-standard ports is accepted');
+putenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS');
+assert_false(mail_private_hosts_allowed(), 'no opt-in -> public hosts only');
+
+// handle_login(): the guard runs before any connection, the rate limiter
+// runs before resolution, and the unauthenticated user gets one generic
+// error while the detail goes to the log. Source guards: the ordering and
+// the absence of the oracle are the invariants.
+$loginSrc2 = (function (string $fn): string {
+    $r = new ReflectionFunction($fn);
+    $lines = file($r->getFileName());
+    return implode('', array_slice($lines, $r->getStartLine() - 1, $r->getEndLine() - $r->getStartLine() + 1));
+})('handle_login');
+assert_true(strpos($loginSrc2, 'db_count_recent_failures') < strpos($loginSrc2, 'resolve_mail_config('),
+    'the rate limiter runs before mail-config resolution');
+assert_true(strpos($loginSrc2, "\$cfg['error']") !== false
+    && strpos($loginSrc2, "\$cfg['error']") < strpos($loginSrc2, 'new MailImap'),
+    'a refused config never reaches a connection');
+assert_not_contains("Unable to connect to ' . h(\$imapCfg['server'])", $loginSrc2,
+    'the login error no longer echoes the host back');
+assert_not_contains('$errDetail', $loginSrc2, 'no errno/banner detail reaches the login page');
+assert_contains("flash_set('error', \$genericError)", $loginSrc2, 'login failures flash the generic error');
+assert_contains('error_log(', $loginSrc2, 'the detail is kept server-side in the log');
 
 // ------------------------------------------------------- server_lock() ---+
 group('server_lock(): the environment pins the mail server');
@@ -462,6 +943,13 @@ assert_eq('out.x.com', $lk['config']['smtp']['server'] ?? null, 'a per-protocol 
 $lockEnv(['EMMMAIL_IMAP_HOST' => '  ', 'EMMMAIL_PROVIDER' => ' ']);
 assert_false(server_lock()['locked'], 'whitespace-only values are unset');
 
+// Operator-chosen, so exempt from the SSRF guard: a locked LAN server is a
+// legitimate deployment, unlike the same address posted in custom fields.
+$lockEnv(['EMMMAIL_IMAP_HOST' => '192.168.1.10', 'EMMMAIL_SMTP_HOST' => '192.168.1.10']);
+$lk = server_lock();
+assert_true($lk['locked'] && $lk['error'] === '', 'a locked LAN host pair is not an error');
+assert_eq('192.168.1.10', $lk['config']['imap']['server'] ?? null, 'the locked LAN imap host is used as-is');
+
 // ---------------------------------------------------- allowed domains ---+
 group('allowed_domains() and email_domain_allowed()');
 
@@ -511,7 +999,114 @@ assert_true($gateAt < (int)strpos($loginSrc, 'db_count_recent_failures'), 'the g
 assert_true($gateAt < (int)strpos($loginSrc, 'new MailImap'), 'the gate runs before any IMAP connection');
 assert_contains("server_lock()['config'] ?? resolve_mail_config(", $loginSrc,
     'a locked server ignores the posted preset and custom fields');
+// The pre-auth session is cleared (and the id regenerated, CSRF reminted)
+// before any auth field is set, or planted state rides into the login.
+$resetAt = strpos($loginSrc, 'login_session_reset()');
+assert_true($resetAt !== false, 'handle_login() resets the session on success');
+assert_true($resetAt < (int)strpos($loginSrc, "\$_SESSION['logged_in']"),
+    'the reset runs before the auth fields are set');
+// Without libsodium there is nowhere safe to keep the password: refuse the
+// login (outside testing) before the password is sent anywhere.
+$sodiumAt = strpos($loginSrc, "function_exists('sodium_crypto_secretbox')");
+assert_true($sodiumAt !== false, 'handle_login() refuses to log in without sodium');
+assert_true($sodiumAt < (int)strpos($loginSrc, 'new MailImap'),
+    'the sodium check runs before any IMAP connection');
+assert_contains("!defined('EMMMAIL_TESTING')", $loginSrc,
+    'the sodium refusal is skipped only under testing');
 $lockEnv([]);
+
+// ------------------------------------- default encryption key (F9) -----+
+group('default_encryption_key_refusal(): no sign-in under the public key');
+
+assert_contains('EMMMAIL_ENCRYPTION_KEY', default_encryption_key_refusal(true, false, false),
+    'default key in production is refused, naming the variable to set');
+assert_eq('', default_encryption_key_refusal(false, false, false),
+    'a configured key passes in production');
+assert_eq('', default_encryption_key_refusal(true, true, false),
+    'debug keeps the zero-config dev flow');
+assert_eq('', default_encryption_key_refusal(true, false, true),
+    'testing keeps the zero-config dev flow');
+// This suite itself runs on the default key under EMMMAIL_TESTING, which is
+// exactly the bypass above; login_gate() must not refuse here.
+assert_eq('', login_gate('me@example.com'),
+    'login_gate passes under testing even on the default key');
+$gateSrc = (string)file_get_contents(__DIR__ . '/../index.php');
+assert_contains('default_encryption_key_refusal(', $gateSrc,
+    'login_gate() checks the default key before any IMAP connection');
+assert_contains("error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset", $gateSrc,
+    'the refusal is logged with the operator fix');
+
+// ------------------------------------------ webroot exposure (F5) ------+
+group('webroot exposure: .htaccess, CLI guards, .env.example (source-level)');
+
+$htaccess = (string)file_get_contents(__DIR__ . '/../.htaccess');
+// Every FilesMatch pattern, applied the way Apache applies it: to the
+// basename of the file being served.
+preg_match_all('/<FilesMatch "([^"]+)">/', $htaccess, $fm);
+$filesMatch = function (string $basename) use ($fm): bool {
+    foreach ($fm[1] as $pattern) {
+        if (preg_match('/' . $pattern . '/', $basename)) return true;
+    }
+    return false;
+};
+foreach (['emmmail.sqlite', 'emmmail.sqlite-wal', 'emmmail.sqlite-shm',
+          'emmmail.sqlite-journal', 'emmmail.sqlite3-wal', 'data.db-journal',
+          '.env', '.htaccess', 'README.md', 'security.md'] as $blocked) {
+    assert_true($filesMatch($blocked), ".htaccess FilesMatch blocks $blocked");
+}
+assert_false($filesMatch('index.php'), '.htaccess does not block the app itself');
+
+// Every RewriteRule pattern, applied to the request path.
+preg_match_all('/^RewriteRule (\S+) - \[F,L\]$/m', $htaccess, $rm);
+$rewriteBlocked = function (string $path) use ($rm): bool {
+    foreach ($rm[1] as $pattern) {
+        if (preg_match('#' . $pattern . '#', $path)) return true;
+    }
+    return false;
+};
+foreach (['tests/unit.php', 'tests/run.php', 'tests', 'tests.php',
+          'docs/knowledge/security.md', 'docs', '.git/config', '.env',
+          'sub/.hidden/file'] as $blocked) {
+    assert_true($rewriteBlocked($blocked), ".htaccess RewriteRule blocks $blocked");
+}
+assert_contains('RewriteCond %{REQUEST_URI} !/\.well-known(/|$)', $htaccess,
+    '.well-known stays reachable for ACME challenges');
+assert_false($rewriteBlocked('index.php'), '.htaccess does not rewrite-block the app');
+
+// CLI-only guards: present, and ahead of anything that does work.
+$cliGuarded = [
+    'tests/run.php'       => "define('EMMMAIL_TEST_RUNNER'",
+    'tests/unit.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/js.php'        => "require_once __DIR__ . '/_harness.php'",
+    'tests/imap.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/smoke.php'     => "require_once __DIR__ . '/_harness.php'",
+    'tests/_harness.php'  => "define('EMMMAIL_TESTING'",
+    'tests/_imap_stub.php' => '$port',
+    'tests.php'           => '$GLOBALS[' . "'TEST_DB_PATH']",
+];
+foreach ($cliGuarded as $file => $firstWork) {
+    $src = (string)file_get_contents(__DIR__ . '/../' . $file);
+    $guardAt = strpos($src, "php_sapi_name() !== 'cli'");
+    assert_true($guardAt !== false, "$file refuses non-CLI SAPIs");
+    assert_contains('http_response_code(403)', $src, "$file answers 403 over HTTP");
+    assert_true($guardAt !== false && $guardAt < (int)strpos($src, $firstWork),
+        "$file guard runs before any test work");
+}
+
+// .env.example names only variables the app actually reads, and says the
+// file itself is never loaded.
+$envExample = (string)file_get_contents(__DIR__ . '/../.env.example');
+assert_contains('EMMMAIL_ENCRYPTION_KEY=', $envExample,
+    '.env.example uses the real encryption-key variable');
+assert_contains('EMMMAIL_DB_PATH=', $envExample,
+    '.env.example uses the real database-path variable');
+assert_contains('does NOT load a .env file', $envExample,
+    '.env.example says the app never loads it');
+assert_contains('OUTSIDE the', $envExample,
+    '.env.example puts the database outside the document root');
+foreach (['EMMMAIL_KEY=', 'EMMMAIL_DB=', 'EMMMAIL_ATTACHMENTS', 'EMMMAIL_SYNC_INTERVAL'] as $dead) {
+    assert_not_contains($dead, $envExample, ".env.example drops the dead $dead name");
+}
 
 // ------------------------------------------------------- tls_ssl_options() -+
 group('tls_ssl_options()');
@@ -723,6 +1318,49 @@ assert_eq(2, db_count_recent_failures('1.2.3.4'), 'counts recent failures for IP
 assert_eq(0, db_count_recent_failures('9.9.9.9'), 'other IP unaffected');
 db_record_login_attempt('1.2.3.4', true);
 assert_eq(2, db_count_recent_failures('1.2.3.4'), 'success not counted as failure');
+
+// Per-account throttle: failures against one address count together even
+// when each arrives from a different IP, normalized for case/whitespace.
+db_record_login_attempt('5.5.5.1', false, 'Victim@Example.com');
+db_record_login_attempt('5.5.5.2', false, ' victim@example.com ');
+db_record_login_attempt('5.5.5.3', false, 'VICTIM@example.com');
+assert_eq(3, db_count_recent_failures_for_email('victim@example.com'),
+    'per-account failures accumulate across IPs');
+assert_eq(3, db_count_recent_failures_for_email(' Victim@Example.COM '),
+    'the account count normalizes case and whitespace');
+assert_eq(0, db_count_recent_failures_for_email('other@example.com'),
+    'another account is unaffected');
+db_record_login_attempt('5.5.5.4', true, 'victim@example.com');
+assert_eq(3, db_count_recent_failures_for_email('victim@example.com'),
+    'a success is not counted as an account failure');
+assert_eq(0, db_count_recent_failures_for_email(''),
+    'attempts recorded without an email form no account bucket');
+assert_true(db_has_column(db_open(), 'login_attempts', 'email'),
+    'login_attempts carries the targeted email (schema v6)');
+$loginIndexes = db_open()->query("SELECT name FROM sqlite_master WHERE type = 'index'")->fetchAll(PDO::FETCH_COLUMN);
+assert_true(in_array('idx_login_email', $loginIndexes, true),
+    'the per-account login index exists');
+
+// A v5 database (login_attempts without email) upgrades in place and keeps
+// its rows; they simply carry no account.
+$v5Path = __DIR__ . '/test_legacy_v5.sqlite';
+@unlink($v5Path);
+$v5 = new PDO('sqlite:' . $v5Path, null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$v5->exec("CREATE TABLE login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL,
+    attempted_at INTEGER NOT NULL, success INTEGER DEFAULT 0)");
+$v5->exec("INSERT INTO login_attempts (ip, attempted_at, success) VALUES ('1.2.3.4', 1700000000, 0)");
+$v5->exec('PRAGMA user_version = 5');
+db_migrate($v5);
+assert_eq(SCHEMA_VERSION, db_schema_version($v5), 'a v5 database upgrades to the current version');
+assert_true(db_has_column($v5, 'login_attempts', 'email'), 'the upgrade adds the email column');
+assert_eq('', (string)$v5->query('SELECT email FROM login_attempts')->fetchColumn(),
+    'pre-v6 attempts keep their row with no account');
+$v5 = null;
+@unlink($v5Path);
 
 // ------------------------------------------------- schema migrations -------+
 group('Tier 2 — schema migrations');
@@ -1573,11 +2211,24 @@ assert_eq('ok', folder_empty_check('Trash'), 'Trash may be emptied');
 assert_eq('ok', folder_empty_check('Junk'), 'Junk may be emptied');
 assert_eq('ok', folder_empty_check('Spam'), 'Spam may be emptied');
 assert_eq('ok', folder_empty_check('INBOX.Trash'), 'a nested Trash may be emptied');
-// Known gap, deliberately not papered over here: isTrashFolder() matches on the
-// substring 'trash'/'kosz' or an exact name, so a nested 'INBOX.Deleted Items'
-// is not recognised as Trash anywhere in the app -- sidebar order and the delete
-// path included. Widening it belongs with those, not in this gate.
-assert_eq('refused', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is not recognised yet');
+assert_eq('ok', folder_empty_check('INBOX/Trash'), 'a slash-nested Trash may be emptied');
+assert_eq('ok', folder_empty_check('[Gmail]/Trash'), 'a Gmail Trash may be emptied');
+assert_eq('ok', folder_empty_check('inbox.trash'), 'the final segment match is case-insensitive');
+assert_eq('ok', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is an exact final segment');
+assert_eq('ok', folder_empty_check('INBOX.Junk E-mail'), 'a nested Junk E-mail may be emptied');
+// The substring classifiers pass these; the destructive gate must not.
+assert_eq('refused', folder_empty_check('Work/Trash-2024'), 'Trash-2024 is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('Trash-2024'), 'nor a top-level Trash-2024');
+assert_eq('refused', folder_empty_check('NotSpam'), 'NotSpam is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('INBOX.NotJunk'), 'nor a nested NotJunk');
+assert_eq('refused', folder_empty_check('Trash/Work'), 'Trash as a parent segment does not make the child Trash');
+assert_eq('refused', folder_empty_check("Trash\r\nDELETE"), 'an unsafe folder name is refused outright');
+// A mapped Trash/Spam is the resolved one, by exact full name only.
+assert_eq('ok', folder_empty_check('Work/Bin', ['trash' => 'Work/Bin']), 'a mapped Trash may be emptied');
+assert_eq('ok', folder_empty_check('work/bin', ['trash' => 'Work/Bin']), 'the mapped match is case-insensitive');
+assert_eq('refused', folder_empty_check('Other/Bin', ['trash' => 'Work/Bin']),
+    'a mapped name does not bless the same final segment elsewhere');
+assert_eq('ok', folder_empty_check('Bulk', ['spam' => 'Bulk']), 'a mapped Spam may be emptied');
 assert_eq('refused', folder_empty_check('INBOX'), 'INBOX may never be emptied');
 assert_eq('refused', folder_empty_check('Archive'), 'nor an ordinary folder');
 assert_eq('refused', folder_empty_check('Sent'), 'nor Sent');
@@ -1587,7 +2238,8 @@ group('?page=emptyFolder replaces the trash-only route');
 
 $emptySrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains("case 'emptyFolder':", $emptySrc, 'the route exists');
-assert_contains('folder_empty_check($folder)', $emptySrc, 'and the gate runs before anything is deleted');
+assert_contains('folder_empty_check($folder, $folderMap)', $emptySrc,
+    'and the gate runs, with the folder map, before anything is deleted');
 assert_not_contains("case 'emptyTrash':", $emptySrc, 'the trash-only route is gone');
 assert_not_contains('function handle_empty_trash', $emptySrc, 'and so is its handler');
 assert_not_contains('public function emptyTrash', $emptySrc, 'emptyFolder() is the only wiper');
@@ -1647,6 +2299,64 @@ assert_false(imap_folder_name_is_safe("INBOX\r\nA001 DELETE"), 'CRLF injection r
 assert_false(imap_folder_name_is_safe("INBOX\x00"), 'NUL byte rejected');
 assert_false(imap_folder_name_is_safe(''), 'empty name rejected');
 assert_false(imap_folder_name_is_safe(str_repeat('a', 300)), 'absurdly long name rejected');
+
+group('imap_search_query_clean(): no CR/LF or control chars reach TEXT "..."');
+
+assert_eq('hello world', imap_search_query_clean('hello world'), 'a plain query passes through');
+assert_eq('ab', imap_search_query_clean("a\r\nb"), 'CR/LF are stripped, not sent');
+assert_eq('ab', imap_search_query_clean("a\x00\x1f\x7fb"), 'NUL and other control chars are stripped');
+assert_eq('ab', imap_search_query_clean('a"b'), 'quotes cannot break out of the quoted criteria');
+assert_eq('ab', imap_search_query_clean('a\\b'), 'backslashes cannot escape the closing quote');
+assert_eq('zażółć', imap_search_query_clean('zażółć'), 'non-ascii text survives');
+
+group('MailImap enforces folder safety centrally, not per caller');
+
+// No connection (ext-imap absent here, unreachable port elsewhere): every
+// entry point must refuse an unsafe name before any c-client call.
+$guardImap = new MailImap('127.0.0.1', 1, 'u@example.com', 'pw', 'ssl', "INBOX}\r\nDELETE");
+assert_false($guardImap->isConnected(), 'an unsafe constructor mailbox never connects as that mailbox');
+assert_false($guardImap->selectFolder("INBOX}\r\nDELETE"), 'selectFolder() refuses an unsafe name');
+assert_eq(null, $guardImap->statusFor('INBOX}'), 'statusFor() refuses an unsafe name');
+assert_false($guardImap->appendToFolder('INBOX}', 'raw'), 'appendToFolder() refuses an unsafe name');
+assert_false($guardImap->createFolder('INBOX}'), 'createFolder() refuses an unsafe name');
+assert_false($guardImap->deleteFolder('INBOX}'), 'deleteFolder() refuses an unsafe name');
+assert_eq(0, $guardImap->moveManyToFolder([1], 'INBOX}'), 'moveManyToFolder() refuses an unsafe destination');
+assert_false($guardImap->moveToFolder(1, 'INBOX}'), 'moveToFolder() refuses an unsafe destination');
+
+$guardSrc = file_get_contents(__DIR__ . '/../index.php');
+$methodBody = function ($name) use ($guardSrc) {
+    $start = (int)strpos($guardSrc, 'function ' . $name . '(');
+    return substr($guardSrc, $start, (int)strpos($guardSrc, "\n  }\n", $start) - $start);
+};
+assert_contains('imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null',
+    $methodBody('fullPath'), 'fullPath() is the central gate: unsafe names yield null');
+foreach (['selectFolder', 'statusFor', 'appendToFolder', 'createFolder', 'deleteFolder'] as $m) {
+    assert_true(strpos($methodBody($m), 'fullPath($folder)') !== false
+        || strpos($methodBody($m), 'imap_folder_name_is_safe($folder)') !== false,
+        $m . '() goes through the central folder gate');
+}
+assert_contains('imap_folder_name_is_safe($dest)', $methodBody('moveManyToFolder'),
+    'the one mover validates its destination');
+assert_contains('imap_search_query_clean($query)', $methodBody('searchEmails'),
+    'searchEmails() cleans the query before building TEXT criteria');
+assert_not_contains("str_replace(['\"', '\\\\'], '', $query)", $methodBody('searchEmails'),
+    'the old quote-only search strip is gone');
+
+group('MailImap::isExactTrashFolder()/isExactJunkFolder(): destructive gates match exactly');
+
+assert_true(MailImap::isExactTrashFolder('Trash'), 'Trash');
+assert_true(MailImap::isExactTrashFolder('INBOX.Trash'), 'INBOX.Trash keeps working');
+assert_true(MailImap::isExactTrashFolder('INBOX.Deleted Items'), 'a nested Deleted Items');
+assert_false(MailImap::isExactTrashFolder('Work/Trash-2024'), 'Work/Trash-2024 is not Trash');
+assert_false(MailImap::isExactTrashFolder('Trashy'), 'Trashy is not Trash');
+assert_true(MailImap::isExactTrashFolder('Papier', ['trash' => 'Papier']), 'a mapped Trash is Trash');
+assert_false(MailImap::isExactTrashFolder('Other/Papier', ['trash' => 'Papier']),
+    'the map matches the full name, not the final segment');
+assert_true(MailImap::isExactJunkFolder('Spam'), 'Spam');
+assert_true(MailImap::isExactJunkFolder('INBOX.Junk'), 'INBOX.Junk keeps working');
+assert_false(MailImap::isExactJunkFolder('NotSpam'), 'NotSpam is not Junk');
+assert_false(MailImap::isExactJunkFolder('Spam-2024'), 'Spam-2024 is not Junk');
+assert_true(MailImap::isExactJunkFolder('Bulk', ['spam' => 'Bulk']), 'a mapped Spam is Junk');
 
 // ------------------------------------------- sync decision (Phase 3) --------+
 group('sync_decide()');
@@ -2298,6 +3008,69 @@ assert_true(1 === preg_match('/<input[^>]*id="login-email"[^>]*placeholder="you@
     view_login(str_repeat('0', 64))), 'the email field hints the first allowed domain, normalised');
 $lockEnv([]);
 
+group('view_login() never prefills stored server config before authentication');
+
+// A saved account's IMAP/SMTP config must not come back for a submitted
+// address: that disclosed it to anyone who typed the victim's email into a
+// failed login, and confirmed the account exists here. localStorage in the
+// caller's own browser is the only prefill.
+$victim = 'victim-prefill@example.com';
+foreach ([
+    'imap_server' => 'imap.secret-victim.example',
+    'imap_port' => '1993',
+    'imap_enc' => 'notls',
+    'smtp_server' => 'smtp.secret-victim.example',
+    'smtp_port' => '2525',
+    'smtp_enc' => 'tls',
+] as $k => $v) {
+    db_set_setting($victim, $k, $v);
+}
+$_POST = ['email' => $victim];
+$loginVictim = view_login(str_repeat('0', 64));
+assert_not_contains('secret-victim.example', $loginVictim,
+    'login: stored IMAP/SMTP hosts are not rendered for a submitted email');
+assert_not_contains('value="1993"', $loginVictim, 'login: the stored IMAP port is not rendered');
+assert_not_contains('value="2525"', $loginVictim, 'login: the stored SMTP port is not rendered');
+assert_not_contains('value="custom" selected', $loginVictim,
+    'login: a stored account does not switch the preset to custom');
+// An unknown address renders the same server fields as a known one: no
+// account-existence oracle in the form either.
+$_POST = ['email' => 'nobody-prefill@example.com'];
+$loginUnknown = view_login(str_repeat('0', 64));
+foreach (['imap_server', 'smtp_server'] as $fld) {
+    $pick = function ($html) use ($fld) {
+        return preg_match('/name="' . $fld . '" value="([^"]*)"/', $html, $m) ? $m[1] : null;
+    };
+    assert_eq($pick($loginUnknown), $pick($loginVictim),
+        "login: $fld is identical for a known and an unknown email");
+}
+// Fields the caller just submitted are their own input and still echo back,
+// so a failed custom login can be corrected without retyping.
+$_POST = ['email' => $victim, 'preset' => 'custom',
+    'imap_server' => 'imap.mine.example', 'smtp_server' => 'smtp.mine.example'];
+$loginOwn = view_login(str_repeat('0', 64));
+assert_contains('imap.mine.example', $loginOwn, 'login: a just-submitted IMAP host still echoes back');
+assert_contains('value="custom" selected', $loginOwn, 'login: a just-submitted custom preset stays selected');
+$_POST = [];
+
+$loginSrc = file_get_contents(__DIR__ . '/../index.php');
+$viewLoginBody = substr($loginSrc, (int)strpos($loginSrc, 'function view_login('));
+$viewLoginBody = substr($viewLoginBody, 0, (int)strpos($viewLoginBody, "\n}\n"));
+assert_not_contains('db_get_setting', $viewLoginBody,
+    'view_login() reads no stored settings at all');
+$handleLoginBody = substr($loginSrc, (int)strpos($loginSrc, 'function handle_login('));
+$handleLoginBody = substr($handleLoginBody, 0, (int)strpos($handleLoginBody, "\n}\n"));
+assert_contains("\$genericError = 'Invalid login or unable to connect.';", $handleLoginBody,
+    'handle_login() answers every failure with the one generic message');
+assert_contains('flash_set(\'error\', $genericError)', $handleLoginBody,
+    'login failures flash that generic message, not the server detail');
+assert_not_contains('h($imap->lastError)', $handleLoginBody,
+    'handle_login() never shows the raw IMAP error pre-auth');
+assert_not_contains("Unable to connect to ' . h(\$imapCfg['server'])", $handleLoginBody,
+    'handle_login() never names the server it probed');
+assert_contains('error_log(', $handleLoginBody,
+    'the server detail goes to the server log only');
+
 $email = ['subject' => 'Re: hi', 'from' => 'a@x.io', 'to' => 'b@y.io',
     'cc' => '', 'date' => '2026-01-01', 'body_text' => 'hello', 'attachments' => []];
 $read = view_read($email, 7, 'INBOX');
@@ -2560,9 +3333,9 @@ assert_not_contains("Best regards,\n\n\n", $sigFwdBody, 'and no double blank lin
 // The reply, the forward and the blank compose are the paths that lost it in a
 // merge. Each one names the identity it signs for.
 $mergeSrc = file_get_contents(__DIR__ . '/../index.php');
-assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $me);'),
+assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $account ?? $me, $me);'),
     'the reply signs for the identity it is sent from');
-assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($me, $me);'),
+assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($addr, $me, $addr);'),
     'the forward and the blank compose sign for the account');
 assert_eq(2, substr_count($mergeSrc, "'body'        => \$sigPrefix . \$quote,"),
     'the reply and the forward put it above the quote');
@@ -3298,18 +4071,21 @@ foreach ($bulkBodies as $fn => $body) {
 
 // Trash means permanent: the delete handler must branch on the folder, not call
 // the move path, or "Delete" on a message already in Trash would refile it.
-assert_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'], 'delete checks for Trash');
+assert_contains('MailImap::isExactTrashFolder($folder, $folderMap)', $bulkBodies['handle_delete'],
+    'delete checks for exact Trash, with the folder map');
+assert_not_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'],
+    'delete never permanent-deletes on a substring match');
 // Body-scoped per branch, not one "calls a *Many variant" guard for the whole
 // function: a single guard passes with the two calls swapped, and the swap
 // destroys mail in one direction and silently refiles it in the other. Deleting
 // something already in Trash must permanently delete; deleting anything else
 // must move it to Trash.
 $delBody = $bulkBodies['handle_delete'];
-$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))'));
+$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))'));
 $trashBranch = substr($trashBranch, 0, (int)strpos($trashBranch, "\n  }\n"));
 assert_contains('deleteManyByUid($uids)', $trashBranch, 'the Trash branch is the permanent one');
 assert_not_contains('moveManyToTrash($uids)', $trashBranch, 'and it never refiles a message that is already in Trash');
-$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))')) + 4);
+$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))')) + 4);
 assert_contains('moveManyToTrash($uids)', $afterTrash, 'the ordinary branch moves to Trash instead of deleting');
 assert_not_contains('deleteManyByUid($uids)', $afterTrash, 'and it never permanently deletes from a live folder');
 
@@ -4000,9 +4776,12 @@ assert_false(request_is_https(
 assert_true(request_is_https(
     ['REMOTE_ADDR' => '10.0.0.2', 'HTTP_X_FORWARDED_PROTO' => 'https, http'], '10.0.0.1, 10.0.0.2'),
     'the first forwarded proto wins, against a proxy list');
-assert_true(request_is_https(
+assert_false(request_is_https(
     ['REMOTE_ADDR' => '203.0.113.9', 'HTTP_X_FORWARDED_PROTO' => 'https'], '1'),
-    "'1' trusts any proxy, as documented");
+    "no wildcard: '1' is not a trusted proxy");
+assert_true(request_is_https(
+    ['REMOTE_ADDR' => '10.0.0.2', 'HTTP_X_FORWARDED_PROTO' => 'https'], '10.0.0.0/8'),
+    'a CIDR range trusts the proxy for X-Forwarded-Proto');
 
 assert_eq(null, https_redirect_url(['HTTP_HOST' => 'mail.example.com', 'REQUEST_URI' => '/?page=inbox'], '0', ''),
     'no redirect unless HTTPS is forced');
@@ -6068,7 +6847,7 @@ group('render_compose() adds each identity signature for the view');
 $psRcSrc = file_get_contents(__DIR__ . '/../index.php');
 $psRcAt = strpos($psRcSrc, 'function render_compose(');
 $psRcBody = $psRcAt === false ? '' : substr($psRcSrc, $psRcAt, strpos($psRcSrc, "\nfunction ", $psRcAt + 10) - $psRcAt);
-assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me);", $psRcBody,
+assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me, current_email());", $psRcBody,
     'render_compose gives every identity its own signature');
 
 group('view_settings() renders a signature box for each alias');
@@ -6116,7 +6895,7 @@ assert_contains("db_set_setting(\$me, 'send_as_signatures'", $psHsBody, 'and sto
 assert_contains('JSON_INVALID_UTF8_SUBSTITUTE', $psHsBody, 'one bad byte cannot wipe the whole map');
 // Without the boxes on the page, the next save would post no signatures and
 // wipe the map.
-assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me)],", $psHsBody,
+assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me, current_email())],", $psHsBody,
     'the settings page renders a box for each saved alias');
 
 group('send-as wiring (source guards)');
@@ -6124,16 +6903,16 @@ group('send-as wiring (source guards)');
 $saSrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains('send_as_parse(is_string($_POST[\'send_as\']', $saSrc, 'handle_settings parses the posted list');
 assert_contains("db_set_setting(\$me, 'send_as'", $saSrc, 'handle_settings stores the normalized list');
-assert_contains('identity_resolve($requested, $identities, $me)', $saSrc, 'the send path resolves the posted from');
+assert_contains('identity_resolve($requested, $identities, $addr)', $saSrc, 'the send path resolves the posted from');
 assert_eq(2, substr_count($saSrc, "is_string(\$_POST['from'] ?? null)"),
     'only the send and draft paths read the posted from, each behind a string check');
-assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $me)'),
+assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $addr)'),
     'and both pass it through identity_resolve');
 assert_contains('smtp_build_raw_message($from,', $saSrc, 'the From header is built from the resolved address');
 assert_contains('smtp_send($smtp, $from,', $saSrc, 'the envelope uses the resolved address');
 assert_true((bool)preg_match('/[\'"]from[\'"]\s*=>\s*\$from/', $saSrc),
     'the undo queue keeps the resolved address');
-assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$me)", $saSrc,
+assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$addr)", $saSrc,
     'a draft restores its own From');
 assert_contains("'own_addresses' => own_identity_addresses", $saSrc,
     'the reader fills the own-address list for reply-all');
@@ -6266,6 +7045,110 @@ group('compose From select styling');
 assert_contains('.compose-row select', css_inline(), 'the From select has a composer rule');
 assert_contains('.compose-row select:focus,', css_inline(), 'a :focus fallback covers older browsers');
 assert_contains('.compose-row select:focus-visible', css_inline(), 'and a visible keyboard focus ring');
+
+group('account identity binding: local data is keyed by email + IMAP host + port');
+
+// The account key is what every local table is keyed by (current_user());
+// the bare address survives only as current_email() for display, From and
+// the IMAP/SMTP username. A server that accepts any password for the
+// victim's address therefore lands on a different, empty identity.
+$akVictim = account_key('Victim@Example.com ', 'IMAP.Migadu.com', 993);
+assert_eq(account_key('victim@example.com', 'imap.migadu.com', 993), $akVictim,
+    'email and host are trimmed and lowercased');
+assert_true($akVictim !== account_key('victim@example.com', 'evil.example.com', 993),
+    'same email on a different IMAP host is a different account');
+assert_true($akVictim !== account_key('victim@example.com', 'imap.migadu.com', 143),
+    'same email and host on a different port is a different account');
+assert_true($akVictim !== 'victim@example.com', 'the key is never the bare email');
+
+$akAttacker = account_key('victim@example.com', 'evil.example.com', 993);
+db_set_setting($akVictim, 'display_name', 'Victim');
+db_upsert_contact($akVictim, 'Friend', 'friend@example.com', false);
+assert_eq(null, db_get_setting($akAttacker, 'display_name'),
+    'a foreign server sees none of the victim settings');
+assert_eq([], db_search_contacts($akAttacker, 'friend'),
+    'a foreign server sees none of the victim contacts');
+assert_eq(1, count(db_search_contacts($akVictim, 'friend')),
+    'the bound identity still sees its own contacts');
+
+// Session derivation: the key set at login wins, then the session mail
+// config, then the bare email (a session with no server bound, as the
+// older tests set up).
+$akPrevSession = [$_SESSION['email'] ?? null, $_SESSION['mail_config'] ?? null, $_SESSION['account_key'] ?? null];
+$_SESSION['email'] = 'Victim@Example.com';
+unset($_SESSION['account_key']);
+$_SESSION['mail_config'] = ['imap' => ['server' => 'IMAP.Migadu.com', 'port' => 993, 'enc' => 'ssl']];
+assert_eq($akVictim, current_user(), 'the session mail config derives the bound key');
+assert_eq('Victim@Example.com', current_email(), 'the real address is kept as posted');
+$_SESSION['account_key'] = $akAttacker;
+assert_eq($akAttacker, current_user(), 'the key bound at login wins over derivation');
+unset($_SESSION['account_key'], $_SESSION['mail_config']);
+assert_eq('Victim@Example.com', current_user(), 'no server bound: bare-email fallback');
+[$_SESSION['email'], $_SESSION['mail_config'], $_SESSION['account_key']] = $akPrevSession;
+foreach (['email', 'mail_config', 'account_key'] as $akK) {
+    if ($_SESSION[$akK] === null) unset($_SESSION[$akK]);
+}
+
+// Identities and signatures read by account key but name the real address.
+db_set_setting($akVictim, 'send_as', 'Sales <sales@example.com>');
+db_set_setting($akVictim, 'signature', 'Victim sig');
+$akIds = send_as_identities($akVictim, 'victim@example.com');
+assert_eq('victim@example.com', $akIds[0]['address'], 'the primary identity is the real address, not the key');
+assert_eq('Victim', $akIds[0]['name'], 'the display name comes from the bound identity');
+assert_eq('sales@example.com', $akIds[1]['address'] ?? null, 'aliases come from the bound identity');
+assert_eq([], array_slice(send_as_identities($akAttacker, 'victim@example.com'), 1),
+    'a foreign server inherits no send-as aliases');
+assert_eq('Victim sig', signature_prefix('victim@example.com', $akVictim, 'victim@example.com'),
+    'the bound identity reads its signature');
+assert_eq('', signature_prefix('victim@example.com', $akAttacker, 'victim@example.com'),
+    'a foreign server reads no signature');
+
+// Legacy rows (keyed by the bare email) move only onto the identity whose
+// host and port match the server config stored with them, and only before
+// that identity has settings of its own.
+$akLegacy = 'legacy-claim@example.com';
+db_set_setting($akLegacy, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy, 'imap_port', '993');
+db_set_setting($akLegacy, 'display_name', 'Legacy');
+db_upsert_contact($akLegacy, 'Old Friend', 'old@example.com', false);
+db_put_body($akLegacy, 'INBOX', 7, 'old-body-blob', time());
+assert_false(db_claim_legacy_account($akLegacy, $akAttacker, 'evil.example.com', 993),
+    'a host that does not match the stored config cannot claim legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacy, 'display_name'), 'a refused claim leaves the rows put');
+$akLegacyKey = account_key($akLegacy, 'imap.migadu.com', 993);
+assert_true(db_claim_legacy_account($akLegacy, $akLegacyKey, 'IMAP.Migadu.com', 993),
+    'the matching host and port claim the legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacyKey, 'display_name'), 'claimed settings land on the bound key');
+assert_eq(null, db_get_setting($akLegacy, 'display_name'), 'and leave the bare email empty');
+assert_eq(1, count(db_search_contacts($akLegacyKey, 'old@example.com')), 'claimed contacts move too');
+assert_eq(null, db_get_body($akLegacyKey, 'INBOX', 7),
+    'legacy bodies sealed under the bare-email key are dropped, not moved as dead ciphertext');
+assert_eq(null, db_get_body($akLegacy, 'INBOX', 7), 'and the orphaned legacy row is gone');
+
+$akLegacy2 = 'legacy-claim2@example.com';
+db_set_setting($akLegacy2, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy2, 'imap_port', '993');
+db_set_setting($akLegacy2, 'display_name', 'Legacy Two');
+$akLegacy2Key = account_key($akLegacy2, 'imap.migadu.com', 993);
+db_set_setting($akLegacy2Key, 'display_name', 'Already Bound');
+assert_false(db_claim_legacy_account($akLegacy2, $akLegacy2Key, 'imap.migadu.com', 993),
+    'an identity with settings of its own never claims over them');
+assert_eq('Already Bound', db_get_setting($akLegacy2Key, 'display_name'), 'the bound settings survive');
+assert_eq('Legacy Two', db_get_setting($akLegacy2, 'display_name'), 'the legacy rows stay orphaned, not merged');
+
+// Wiring guards: login binds the key and stores config under it, the claim
+// is gated on a locked or preset server (never a custom host an attacker
+// chose), and SMTP authenticates as the real address.
+$akSrc = file_get_contents(__DIR__ . '/../index.php');
+$akLogin = $fnBody($akSrc, 'handle_login');
+assert_contains("\$_SESSION['account_key'] = \$accountKey;", $akLogin, 'login binds the account key into the session');
+assert_contains('db_set_setting($accountKey, $k, $v)', $akLogin, 'stored server config is keyed by the bound identity');
+assert_not_contains('db_set_setting($email,', $akLogin, 'nothing at login is keyed by the bare email');
+assert_contains('db_claim_legacy_account($email, $accountKey,', $akLogin, 'login offers the legacy claim');
+assert_contains("server_lock()['locked'] || isset(server_presets()[\$preset])", $akLogin,
+    'the claim is gated on a locked or preset server, never a custom host');
+assert_not_contains('smtp_connect($sc[\'server\'], $sc[\'port\'], $me,', $akSrc,
+    'SMTP never authenticates as the account key');
 
 // ------------------------------------------------------------- summary ------+
 summary();
