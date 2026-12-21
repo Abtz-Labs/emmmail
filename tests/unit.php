@@ -6547,6 +6547,7 @@ db_set_setting($akLegacy, 'imap_server', 'imap.migadu.com');
 db_set_setting($akLegacy, 'imap_port', '993');
 db_set_setting($akLegacy, 'display_name', 'Legacy');
 db_upsert_contact($akLegacy, 'Old Friend', 'old@example.com', false);
+db_put_body($akLegacy, 'INBOX', 7, 'old-body-blob', time());
 assert_false(db_claim_legacy_account($akLegacy, $akAttacker, 'evil.example.com', 993),
     'a host that does not match the stored config cannot claim legacy rows');
 assert_eq('Legacy', db_get_setting($akLegacy, 'display_name'), 'a refused claim leaves the rows put');
@@ -6556,6 +6557,9 @@ assert_true(db_claim_legacy_account($akLegacy, $akLegacyKey, 'IMAP.Migadu.com', 
 assert_eq('Legacy', db_get_setting($akLegacyKey, 'display_name'), 'claimed settings land on the bound key');
 assert_eq(null, db_get_setting($akLegacy, 'display_name'), 'and leave the bare email empty');
 assert_eq(1, count(db_search_contacts($akLegacyKey, 'old@example.com')), 'claimed contacts move too');
+assert_eq(null, db_get_body($akLegacyKey, 'INBOX', 7),
+    'legacy bodies sealed under the bare-email key are dropped, not moved as dead ciphertext');
+assert_eq(null, db_get_body($akLegacy, 'INBOX', 7), 'and the orphaned legacy row is gone');
 
 $akLegacy2 = 'legacy-claim2@example.com';
 db_set_setting($akLegacy2, 'imap_server', 'imap.migadu.com');

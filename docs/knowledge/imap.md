@@ -26,8 +26,10 @@ The memo is set only when `imap_errors()` is empty after the open (same trap as 
 
 ## Bodies are cached, encrypted (schema v5)
 `message_bodies` holds the JSON message array under `sodium_crypto_secretbox`, key from
-`body_key_derive($password, $email)` at login (`sodium_crypto_pwhash`, Argon2id, interactive
-limits, salt from the address), kept in `$_SESSION['body_key']` through `session_encrypt()`.
+`body_key_derive($password, $accountKey)` at login (`sodium_crypto_pwhash`, Argon2id,
+interactive limits, salt from the bound account identity), kept in `$_SESSION['body_key']`
+through `session_encrypt()`. Legacy bodies sealed under the bare-email key are dropped when
+rows are claimed onto the bound account.
 No sodium → `body_cache_key()` is null → no cache, never a plain one. A wrong key is a miss.
 
 - **The stored copy is the decoded raw message**, not the sanitized output: `sanitize_html` and

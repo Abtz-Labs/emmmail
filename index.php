@@ -2069,11 +2069,15 @@ function db_claim_legacy_account(string $email, string $accountKey, string $host
     $pdo->beginTransaction();
     foreach (
       ['settings', 'contacts', 'search_cache', 'messages', 'folder_state',
-       'folder_list_cache', 'folder_counts', 'message_bodies'] as $table
+       'folder_list_cache', 'folder_counts'] as $table
     ) {
       $stmt = $pdo->prepare("UPDATE $table SET user_email = ? WHERE user_email = ?");
       $stmt->execute([$accountKey, $email]);
     }
+    // Bodies were sealed under the old bare-email key, so moving them would
+    // only orphan undecryptable ciphertext; drop the legacy cache instead.
+    $stmt = $pdo->prepare('DELETE FROM message_bodies WHERE user_email = ?');
+    $stmt->execute([$email]);
     $pdo->commit();
     return true;
   } catch (Throwable $e) {
