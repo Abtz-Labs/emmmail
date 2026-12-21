@@ -130,17 +130,18 @@ function h($s)
 }
 
 // Encrypt a value for storage in the session (used for the mail password).
-// Returns [ciphertext, nonce] base64 pairs joined by ':'; '' on soft failure.
+// Returns [ciphertext, nonce] base64 pairs joined by ':'. Fails closed: ''
+// when libsodium is missing, never a base64 plaintext fallback -- a copied
+// session file must not hand back the password. handle_login() refuses the
+// login in that case, so '' here is a belt to that brace.
 function session_encrypt(string $plain): string
 {
   if (!function_exists('sodium_crypto_secretbox')) {
-    return base64_encode($plain);
+    return '';
   }
-  $key = sodium_crypto_shorthash_keygen();
   // Derive a deterministic key so we can decrypt across requests using only
-  // the server secret + a per-session salt. Simpler: derive from secret.
-  $secret = ENCRYPTION_KEY;
-  $key = hash('sha256', $secret, true);
+  // the server secret.
+  $key = hash('sha256', ENCRYPTION_KEY, true);
   $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
   $cipher = sodium_crypto_secretbox($plain, $nonce, $key);
   return base64_encode($cipher) . ':' . base64_encode($nonce);
@@ -148,8 +149,10 @@ function session_encrypt(string $plain): string
 
 function session_decrypt(string $stored): string
 {
-  if (strpos($stored, ':') === false) {
-    return base64_decode($stored) ?: '';
+  // No ':' means it is not one of ours -- in particular a legacy base64
+  // plaintext value, which must not decrypt back into a password.
+  if (!function_exists('sodium_crypto_secretbox_open') || strpos($stored, ':') === false) {
+    return '';
   }
   list($cipher, $nonce) = explode(':', $stored, 2);
   $cipher = base64_decode($cipher);
@@ -1230,6 +1233,20 @@ function csrf_page_token(): string
     $_SESSION['__mail_csrf'] = csrf_generate();
   }
   return $_SESSION['__mail_csrf'];
+}
+
+// Start the authenticated session from nothing. Regenerating the id alone
+// (fixation protection) kept every pre-auth value: with a planted session
+// cookie, a queued undo-send could flush as the victim, and the CSRF secret
+// survived the privilege change. Clear first, regenerate, then mint a fresh
+// CSRF token; handle_login() sets the auth fields after this returns.
+function login_session_reset(): void
+{
+  $_SESSION = [];
+  if (session_status() === PHP_SESSION_ACTIVE) {
+    session_regenerate_id(true);
+  }
+  csrf_page_token();
 }
 
 // Parse PHP ini shorthand like '8M', '512K', '1G' into bytes. Returns 0 for
@@ -6133,6 +6150,15 @@ function handle_login(): void
       exit;
     }
 
+    // The password lives in the session, encrypted with libsodium. Without
+    // the extension there is nowhere safe to keep it, so refuse the login
+    // rather than store it recoverably -- before it is sent anywhere.
+    if (!function_exists('sodium_crypto_secretbox') && !defined('EMMMAIL_TESTING')) {
+      flash_set('error', 'Server misconfiguration: the PHP libsodium extension is required to sign in.');
+      render_login();
+      exit;
+    }
+
     $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
     $imapCfg = $cfg['imap'];
 
@@ -6148,8 +6174,9 @@ function handle_login(): void
     $imap = new MailImap($imapCfg['server'], $imapCfg['port'], $email, $password, $imapCfg['enc']);
     if ($imap->isConnected()) {
       $imap->disconnect();
-      // Session fixation protection: new session id after auth.
-      session_regenerate_id(true);
+      // Nothing pre-auth survives: clear the session, regenerate the id
+      // (fixation protection) and mint a fresh CSRF token, then set auth.
+      login_session_reset();
       $_SESSION['logged_in'] = true;
       $_SESSION['email']     = $email;
       $_SESSION['pass']      = session_encrypt($password);
