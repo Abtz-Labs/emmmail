@@ -67,7 +67,12 @@ Protected folders are enforced by pure gates (`folder_create_check`, `folder_del
 `ok|protected|invalid`) **before any connection is opened**. Hiding a button is presentation,
 not a control. `folder_move_check()` also builds `move_target_options()`, so the picker can
 never offer a move the server will refuse. `folder_empty_check()` is the only thing between a
-stray folder name and total loss, and `emptyFolder()` deletes by SEQUENCE NUMBER.
+stray folder name and total loss, and `emptyFolder()` deletes by SEQUENCE NUMBER. It accepts
+only an exact resolved Trash/Junk (mapped full name or exact final segment, via
+`isExactTrashFolder()`/`isExactJunkFolder()`) and refuses unsafe names; the substring
+classifiers are for non-destructive classification only. `MailImap::fullPath()` rejects an
+unsafe folder name centrally, and `imap_search_query_clean()` strips quotes, backslashes and
+control characters before the search query reaches `TEXT "..."`.
 
 ## Addresses compare case-insensitively
 RFC 5321 says the local part is case-sensitive. Honouring that puts the user back in their own

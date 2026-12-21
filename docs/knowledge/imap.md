@@ -220,10 +220,15 @@ Trash 5. `view_sidebar()` draws the divider purely on a group change, so putting
 `FOLDER_LIST_TTL_SECONDS` (15 min) **with** the `group` key — without it an open session
 keeps the old order until the cache expires.
 
-Known gap, pinned by a test: nested `INBOX.Deleted Items` is not recognised as Trash
-anywhere. The cost of that gap rose with bulk delete: `moveManyToTrash()` falls back
-to a **hard delete** when `findTrashFolder()` returns null, so one unrecognised Trash
-mailbox now means up to 200 messages gone with no undo.
+Known gap: `findTrashFolderIn()`/`matchSpecialFolder()` still does not recognise a nested
+`INBOX.Deleted Items` as Trash. The destructive gates (`folder_empty_check()`,
+`handle_delete()`, `delete_is_permanent()`) instead use exact final-segment matching
+(`MailImap::isExactTrashFolder()`/`isExactJunkFolder()` — mapped full name or exact final
+path segment), so `Work/Trash-2024` and `NotSpam` are never emptied or hard-deleted and a
+nested `INBOX.Deleted Items` is recognised by them. The cost of the remaining gap rose with
+bulk delete: `moveManyToTrash()` falls back to a **hard delete** when `findTrashFolder()`
+returns null, so one unrecognised Trash mailbox still means up to 200 messages gone with no
+undo.
 
 The confirm copy no longer hides that. `MailImap::findTrashFolderIn($folders, $map)`
 is the single resolver: `findTrashFolder()` calls it with the live list, and the

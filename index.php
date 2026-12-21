@@ -3462,6 +3462,15 @@ function imap_folder_name_is_safe(string $folder): bool
   return !preg_match('/[\x00-\x1F\x7F]/', $folder);
 }
 
+// A user search query interpolated into the IMAP criteria TEXT "...". Quotes
+// and backslashes would break out of the quoted string; CR/LF and the other
+// control characters would inject a second IMAP command. Strip all of them.
+// Pure, so the rule is testable without a connection.
+function imap_search_query_clean(string $query): string
+{
+  return (string)preg_replace('/[\x00-\x1F\x7F"\\\\]/', '', $query);
+}
+
 // Drive one sync for the sync endpoint. Separate from handle_sync() so it can be
 // tested without a session or HTTP.
 //
@@ -4052,7 +4061,9 @@ class MailImap
 
     $verify = IMAP_VERIFY_CERT ? '' : '/novalidate-cert';
     $this->serverPrefix = '{' . $server . ':' . $port . '/imap/' . $encryption . $verify . '}';
-    if ($mailbox !== '') {
+    // An unsafe mailbox name never reaches the c-client spec; the half-open
+    // below still connects, and selectFolder() refuses the name again.
+    if ($mailbox !== '' && imap_folder_name_is_safe($mailbox)) {
       @imap_errors();
       $this->conn = @imap_open($this->serverPrefix . $mailbox, $username, $password, OP_SILENT, 1);
       $errs = @imap_errors();
@@ -4107,9 +4118,13 @@ class MailImap
     $this->disconnect();
   }
 
-  private function fullPath(string $folder): string
+  // The one place a folder name joins the c-client mailbox spec, so the one
+  // place the safety rule is enforced for every caller: an unsafe name (braces
+  // redirecting the connection, CR/LF injecting a command) yields null, and
+  // each caller refuses instead of sending anything.
+  private function fullPath(string $folder): ?string
   {
-    return $this->serverPrefix . $folder;
+    return imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null;
   }
 
   /**
@@ -4120,6 +4135,10 @@ class MailImap
    */
   public function selectFolder(string $folder, bool $force = false): bool
   {
+    if (!imap_folder_name_is_safe($folder)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     // Already selected: skip the round trip. The memo is only ever set after a
     // verified select, so a failed select can never be short-circuited into
     // looking like a success -- callers would then operate on the wrong mailbox.
@@ -4331,6 +4350,45 @@ class MailImap
     $n = strtolower($folder);
     return in_array($n, ['junk', 'spam', 'junk e-mail', 'bulk mail'], true)
       || strpos($n, 'junk') !== false || strpos($n, 'spam') !== false;
+  }
+
+  // The destructive gates (empty-folder, permanent delete) must not use the
+  // substring classifiers above: Work/Trash-2024 and NotSpam are ordinary
+  // folders, and emptying one destroys mail. These match only a resolved
+  // Trash/Junk: the folder map's exact full name when the user mapped one,
+  // or an exact known name as the final path segment (INBOX.Trash and
+  // [Gmail]/Trash count; Trash-2024 does not). Pure and static, like the
+  // classifiers, so handlers and render copy ask the same question.
+  public static function isExactTrashFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['trash', 'kosz', 'kosz na śmieci', 'deleted', 'deleted items'],
+      $folderMap['trash'] ?? null
+    );
+  }
+
+  public static function isExactJunkFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['junk', 'spam', 'junk e-mail', 'bulk mail'],
+      $folderMap['spam'] ?? $folderMap['junk'] ?? null
+    );
+  }
+
+  private static function isExactRoleFolder(string $folder, array $names, $mapped): bool
+  {
+    $folder = trim($folder);
+    if ($folder === '') {
+      return false;
+    }
+    if (is_string($mapped) && trim($mapped) !== '' && strcasecmp($folder, trim($mapped)) === 0) {
+      return true;
+    }
+    $parts = preg_split('#[./]#', $folder) ?: [];
+    $last = trim((string)end($parts));
+    return $last !== '' && in_array(mb_strtolower($last, 'UTF-8'), $names, true);
   }
 
   public static function isArchiveFolder(string $folder): bool
@@ -4799,7 +4857,7 @@ class MailImap
     if (!$this->selectFolder($folder)) {
       return ['emails' => [], 'total' => 0, 'pages' => 0, 'current_page' => $page, 'query' => $query];
     }
-    $escaped = str_replace(['"', '\\'], '', $query);
+    $escaped = imap_search_query_clean($query);
     // Single TEXT search (covers subject, from, body) with UTF-8 charset.
     // Message numbers, not SE_UID: see getEmails() on the FT_UID cost.
     $msgnos = @imap_search($this->conn, 'TEXT "' . $escaped . '"', SE_FREE, 'UTF-8');
@@ -4889,6 +4947,12 @@ class MailImap
 
   public function moveManyToFolder(array $uids, string $dest): int
   {
+    // The destination is a mailbox name like any other: refuse an unsafe one
+    // here, in the one mover, rather than trusting every caller to check.
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return 0;
+    }
     $uids = array_values(array_filter($uids, function ($n) {
       return is_int($n) && $n > 0;
     }));
@@ -4904,6 +4968,10 @@ class MailImap
 
   public function moveToFolder(int $uid, string $dest): bool
   {
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     if ($uid < 1) {
       return false; // imap_msgno() throws below 1
     }
@@ -4958,7 +5026,12 @@ class MailImap
 
   public function appendToFolder(string $folder, string $rawMessage, string $flags = '\\Seen'): bool
   {
-    return (bool)@imap_append($this->conn, $this->fullPath($folder), $rawMessage, $flags);
+    $path = $this->fullPath($folder);
+    if ($path === null || !$this->conn) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
+    return (bool)@imap_append($this->conn, $path, $rawMessage, $flags);
   }
 
   // --- Mailbox management ---
@@ -4970,8 +5043,13 @@ class MailImap
 
   public function createFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_createmailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_createmailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -4982,8 +5060,13 @@ class MailImap
 
   public function deleteFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_deletemailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_deletemailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -5005,10 +5088,11 @@ class MailImap
    */
   public function statusFor(string $folder): ?array
   {
-    if (!$this->conn) {
+    $path = $this->fullPath($folder);
+    if (!$this->conn || $path === null) {
       return null;
     }
-    $s = @imap_status($this->conn, $this->fullPath($folder), SA_ALL);
+    $s = @imap_status($this->conn, $path, SA_ALL);
     if (!$s) {
       return null;
     }
@@ -5040,7 +5124,7 @@ class MailImap
    */
   public function storageQuota(string $mailbox = 'INBOX'): ?array
   {
-    if (!$this->conn || !function_exists('imap_get_quotaroot')) {
+    if (!$this->conn || !function_exists('imap_get_quotaroot') || !imap_folder_name_is_safe($mailbox)) {
       return null;
     }
     @imap_errors();
@@ -6061,6 +6145,7 @@ function folder_listing_data(string $folder): array
 // The render payload render_inbox()/view_mailbox() expect, for one folder.
 function folder_listing_view_data(array $data, string $folder, string $title): array
 {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   return [
     'emails'         => $data['emails'],
     'total'          => $data['total'],
@@ -6069,12 +6154,14 @@ function folder_listing_view_data(array $data, string $folder, string $title): a
     'current_folder' => $folder,
     'title'          => $title,
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    // Exact, not substring: these flags offer Empty/Restore and hide Spam,
+    // so Work/Trash-2024 and NotSpam must not carry them.
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'threads'        => !empty($data['threads']),
     'folders'        => $data['folders'],
-    'folder_map'     => json_decode((string)user_setting('protected_folders', '{}'), true) ?: null,
+    'folder_map'     => $folderMap,
     'search_query'   => '',
     'last_sync_ts'   => $data['last_sync_ts'],
   ];
@@ -6892,8 +6979,11 @@ function handle_delete(): void
     respond_mutation(false, 'Could not open the folder.', $folder);
   }
   $me = current_user();
-  // Already in Trash means the user asked for the permanent one.
-  if (MailImap::isTrashFolder($folder)) {
+  // Already in Trash means the user asked for the permanent one. Exact match
+  // only: a folder merely containing "trash" (Work/Trash-2024) is ordinary
+  // mail and moves to Trash like anything else.
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (MailImap::isExactTrashFolder($folder, $folderMap)) {
     $count = $imap->deleteManyByUid($uids);
     if ($count > 0) {
       foreach ($uids as $uid) {
@@ -7036,13 +7126,14 @@ function handle_empty_folder(): void
     exit('Forbidden');
   }
   $folder = urldecode($_POST['folder'] ?? '');
-  if (folder_empty_check($folder) !== 'ok') {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (folder_empty_check($folder, $folderMap) !== 'ok') {
     flash_set('error', 'That folder cannot be emptied.');
     redirect('?page=folder&folder=' . urlencode($folder ?: 'INBOX'));
   }
   $imap = imap_for_session();
   $ok = $imap->emptyFolder($folder);
-  $label = MailImap::isJunkFolder($folder) ? 'Spam' : 'Trash';
+  $label = MailImap::isExactJunkFolder($folder, $folderMap) ? 'Spam' : 'Trash';
   flash_set($ok ? 'success' : 'error', $ok ? $label . ' emptied.' : 'Could not empty ' . $label . '.');
   if ($ok) {
     db_delete_messages(current_user(), $folder);
@@ -7347,12 +7438,13 @@ function handle_search(): void
     return $imapHolder;
   };
 
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   $base = [
     'current_folder' => $folder,
     'title'          => "Search: \"$query\"",
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'search_query'   => $query,
     'last_sync_ts'   => (int)(db_get_folder_state($me, $folder)['last_sync_ts'] ?? 0),
@@ -11990,7 +12082,7 @@ function move_target_options(array $folders, string $from): string
 // with no undo. No list, or no Trash in it, proves nothing, so it answers yes.
 function delete_is_permanent(string $folder, array $folders = [], ?array $folderMap = null): bool
 {
-  return MailImap::isTrashFolder($folder) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
+  return MailImap::isExactTrashFolder($folder, $folderMap) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
 }
 
 // The wording for a delete confirm. It says "permanently" exactly when
@@ -12671,12 +12763,16 @@ function folder_move_check(string $from, string $to, array $folders): string
  * the only thing standing between a stray folder name and total data loss. Only
  * the two mailboxes whose contents are already discarded may be emptied.
  */
-function folder_empty_check(string $folder): string
+function folder_empty_check(string $folder, ?array $folderMap = null): string
 {
-  if (trim($folder) === '') {
+  if (trim($folder) === '' || !imap_folder_name_is_safe($folder)) {
     return 'refused';
   }
-  return (MailImap::isTrashFolder($folder) || MailImap::isJunkFolder($folder)) ? 'ok' : 'refused';
+  // Exact resolved Trash/Junk only: the substring classifiers would also
+  // pass Work/Trash-2024 and NotSpam, and this gate guards a whole-mailbox
+  // wipe. The user's folder map, when set, names the real Trash/Spam.
+  return (MailImap::isExactTrashFolder($folder, $folderMap)
+    || MailImap::isExactJunkFolder($folder, $folderMap)) ? 'ok' : 'refused';
 }
 
 // Gate for creating a folder: 'ok' or 'invalid'. Pure. A name that collides with
@@ -12821,7 +12917,7 @@ function view_message_actions(array $email, int $uid, string $folder, string $me
     . icon('arrow-back') . ' <span class="btn-label">Back</span></a>'
     : '';
   // Spam has nowhere to go from Spam, so the button is not rendered there.
-  $spamButton = MailImap::isJunkFolder($folder) ? ''
+  $spamButton = MailImap::isExactJunkFolder($folder) ? ''
     : '<form method="POST" action="?page=spam" style="display:inline" '
     . 'onsubmit="rowAction(' . $uid . ', \'' . $enc . '\', \'?page=spam\', \'remove\', null, \'?page=inbox\'); return false;">'
     . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
