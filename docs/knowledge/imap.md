@@ -26,8 +26,10 @@ The memo is set only when `imap_errors()` is empty after the open (same trap as 
 
 ## Bodies are cached, encrypted (schema v5)
 `message_bodies` holds the JSON message array under `sodium_crypto_secretbox`, key from
-`body_key_derive($password, $email)` at login (`sodium_crypto_pwhash`, Argon2id, interactive
-limits, salt from the address), kept in `$_SESSION['body_key']` through `session_encrypt()`.
+`body_key_derive($password, $accountKey)` at login (`sodium_crypto_pwhash`, Argon2id,
+interactive limits, salt from the bound account identity), kept in `$_SESSION['body_key']`
+through `session_encrypt()`. Legacy bodies sealed under the bare-email key are dropped when
+rows are claimed onto the bound account.
 No sodium → `body_cache_key()` is null → no cache, never a plain one. A wrong key is a miss.
 
 - **The stored copy is the decoded raw message**, not the sanitized output: `sanitize_html` and
@@ -220,10 +222,15 @@ Trash 5. `view_sidebar()` draws the divider purely on a group change, so putting
 `FOLDER_LIST_TTL_SECONDS` (15 min) **with** the `group` key — without it an open session
 keeps the old order until the cache expires.
 
-Known gap, pinned by a test: nested `INBOX.Deleted Items` is not recognised as Trash
-anywhere. The cost of that gap rose with bulk delete: `moveManyToTrash()` falls back
-to a **hard delete** when `findTrashFolder()` returns null, so one unrecognised Trash
-mailbox now means up to 200 messages gone with no undo.
+Known gap: `findTrashFolderIn()`/`matchSpecialFolder()` still does not recognise a nested
+`INBOX.Deleted Items` as Trash. The destructive gates (`folder_empty_check()`,
+`handle_delete()`, `delete_is_permanent()`) instead use exact final-segment matching
+(`MailImap::isExactTrashFolder()`/`isExactJunkFolder()` — mapped full name or exact final
+path segment), so `Work/Trash-2024` and `NotSpam` are never emptied or hard-deleted and a
+nested `INBOX.Deleted Items` is recognised by them. The cost of the remaining gap rose with
+bulk delete: `moveManyToTrash()` falls back to a **hard delete** when `findTrashFolder()`
+returns null, so one unrecognised Trash mailbox still means up to 200 messages gone with no
+undo.
 
 The confirm copy no longer hides that. `MailImap::findTrashFolderIn($folders, $map)`
 is the single resolver: `findTrashFolder()` calls it with the live list, and the

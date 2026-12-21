@@ -377,7 +377,7 @@ Config is via environment variables read at startup.
 | `EMMMAIL_SMTP_ENCRYPTION` | `tls` | Default SMTP transport (`tls`) |
 | `EMMMAIL_VERIFY_CERT` | `1` | Set `0` to skip TLS certificate verification |
 | `EMMMAIL_CAFILE` | (system) | Path to a CA bundle for SMTP TLS verification |
-| `EMMMAIL_ENCRYPTION_KEY` | dev default | Secret used to encrypt the session password |
+| `EMMMAIL_ENCRYPTION_KEY` | (required) | Secret used to encrypt the session password; sign-in is refused while unset outside `EMMMAIL_DEBUG=1` |
 | `EMMMAIL_TRUSTED_PROXIES` | (empty) | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` the login rate limiter may believe; empty = always use the direct peer address |
 | `EMMMAIL_DEBUG` | `0` | Set `1` to surface PHP errors in the response |
 
@@ -601,11 +601,19 @@ to consider:
   fastcgi_param EMMMAIL_DB_PATH /var/data/emmmail.sqlite;
   ```
 
-- **Encryption key.** Set `EMMMAIL_ENCRYPTION_KEY` to a long random secret. It
-  is used to encrypt the account password held in the server-side session. The
-  built-in default is for development only.
+- **Encryption key.** Set `EMMMAIL_ENCRYPTION_KEY` to a long random secret
+  (e.g. `openssl rand -hex 32`) in the server environment — Emmmail does not
+  load a `.env` file, and `.env.example` is only a reference for the variable
+  names. It encrypts the account password held in the server-side session.
+  The built-in default is public, so sign-in is refused while it is in
+  effect, unless `EMMMAIL_DEBUG=1` (development only). Put
+  `EMMMAIL_DB_PATH` outside the document root too: the in-docroot default
+  relies on `.htaccess` to keep the database and its `-wal`/`-shm` sidecars
+  from being downloaded.
 
-- **Do not deploy the `tests/` directory** to production. It is development-only.
+- **Do not deploy the `tests/` directory** (or `tests.php`) to production.
+  It is development-only. If it is deployed anyway, `.htaccess` blocks it
+  and every suite refuses to run outside the CLI.
 
 ## Contributing
 
