@@ -98,8 +98,10 @@ request, shared by all forms (`csrf_page_token()`). A successful login runs
 `login_session_reset()` first: clears pre-auth session state, regenerates the id and mints a
 fresh CSRF token before any auth field is set. The login page is a preset dropdown only
 — never auto-detect, and never derive the server from the email domain. `login_attempts`
-throttles. Test suites refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs
-and dotfiles.
+throttles per IP and per normalized account. `client_ip()` trusts `REMOTE_ADDR` unless the
+peer matches `EMMMAIL_TRUSTED_PROXIES` (IPs/CIDRs, fail-closed); then `X-Forwarded-For` is
+walked right-to-left to the first untrusted hop, and `Client-IP` is never read. Test suites
+refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs and dotfiles.
 
 **Local data is bound to the authenticating server.** Every table is keyed by
 `account_key(email, imap_host, imap_port)` (`current_user()`), never by the bare email;

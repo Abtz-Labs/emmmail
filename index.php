@@ -70,7 +70,7 @@ define('DEFAULT_SHOW_REMOTE_IMAGES', '0');
 define('LOGIN_MAX_FAILURES', 5);
 define('LOGIN_WINDOW_SECONDS', 900);       // 15 min
 define('SEARCH_CACHE_TTL_SECONDS', 604800); // 7 days
-define('SCHEMA_VERSION', 5);               // see db_migration_step()
+define('SCHEMA_VERSION', 6);               // see db_migration_step()
 define('FOLDER_LIST_TTL_SECONDS', 900);    // 15 min; LIST rarely changes
 define('UNDO_FLUSH_TRIES', 3);             // a queued message that can be neither sent nor saved
 define('SYNC_FULL_INTERVAL_SECONDS', 300); // flag reconcile cadence; STATUS catches arrivals, expunges and reads
@@ -2020,6 +2020,24 @@ function db_migration_step(PDO $pdo, int $version): void
         ON message_bodies(user_email, fetched_at)");
       break;
 
+    case 6:
+      // Per-account login throttle: attempts now carry the normalized email
+      // they targeted, so guessing one account from many IPs still trips the
+      // limit. Rows from before this step have no email ('') and only count
+      // toward the per-IP limit, as they did when they were recorded.
+      $pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        ip           TEXT NOT NULL,
+        email        TEXT NOT NULL DEFAULT '',
+        attempted_at INTEGER NOT NULL,
+        success      INTEGER DEFAULT 0
+    )");
+      if (!db_has_column($pdo, 'login_attempts', 'email')) {
+        $pdo->exec("ALTER TABLE login_attempts ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+      }
+      $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_email ON login_attempts(email, attempted_at)");
+      break;
+
     default:
       throw new RuntimeException('Unknown schema migration step: ' . $version);
   }
@@ -3244,12 +3262,19 @@ function db_set_folder_list(string $email, array $folders): bool
 }
 
 // --- Login attempts (brute-force protection) ---
-function db_record_login_attempt($ip, $success)
+// The account an attempt targeted, normalized the same way at record and at
+// count time so case/whitespace variants share one throttle bucket.
+function login_attempt_email($email): string
+{
+  return strtolower(trim((string)$email));
+}
+
+function db_record_login_attempt($ip, $success, $email = '')
 {
   $pdo = db_open();
   if (!$pdo) return;
-  $stmt = $pdo->prepare('INSERT INTO login_attempts (ip, attempted_at, success) VALUES (?, ?, ?)');
-  $stmt->execute([$ip, time(), $success ? 1 : 0]);
+  $stmt = $pdo->prepare('INSERT INTO login_attempts (ip, email, attempted_at, success) VALUES (?, ?, ?, ?)');
+  $stmt->execute([$ip, login_attempt_email($email), time(), $success ? 1 : 0]);
 }
 
 function db_count_recent_failures($ip, $windowSeconds = LOGIN_WINDOW_SECONDS)
@@ -3259,6 +3284,20 @@ function db_count_recent_failures($ip, $windowSeconds = LOGIN_WINDOW_SECONDS)
   $cutoff = time() - $windowSeconds;
   $stmt = $pdo->prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE ip = ? AND success = 0 AND attempted_at >= ?');
   $stmt->execute([$ip, $cutoff]);
+  return (int)$stmt->fetch()['c'];
+}
+
+// Same window as the per-IP count: rotating IPs must not buy more guesses at
+// one account than a single IP gets.
+function db_count_recent_failures_for_email($email, $windowSeconds = LOGIN_WINDOW_SECONDS)
+{
+  $email = login_attempt_email($email);
+  if ($email === '') return 0;
+  $pdo = db_open();
+  if (!$pdo) return 0;
+  $cutoff = time() - $windowSeconds;
+  $stmt = $pdo->prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE email = ? AND success = 0 AND attempted_at >= ?');
+  $stmt->execute([$email, $cutoff]);
   return (int)$stmt->fetch()['c'];
 }
 
@@ -6109,20 +6148,86 @@ function own_identity_addresses(array $identities): array
   return $out;
 }
 
-// Get client IP for rate limiting.
+// Proxies whose X-Forwarded-For may be believed, from EMMMAIL_TRUSTED_PROXIES
+// (comma/whitespace-separated IPs and CIDRs, IPv4 or IPv6). Empty by default:
+// a forwarding header from an untrusted peer is attacker-controlled, and
+// trusting it let a guesser rotate the header to dodge the login rate limit.
+// Read at call time, like server_lock(), so the tests can putenv().
+function trusted_proxies(): array
+{
+  $out = [];
+  foreach (preg_split('/[\s,]+/', trim((string)getenv('EMMMAIL_TRUSTED_PROXIES'))) as $entry) {
+    if ($entry !== '') $out[] = $entry;
+  }
+  return $out;
+}
+
+// Is $ip inside any trusted-proxy entry (an exact IP or a CIDR range)?
+// Malformed entries and cross-family comparisons never match: a typo in the
+// operator's list must fail closed, not widen trust.
+function ip_is_trusted_proxy(string $ip, array $proxies): bool
+{
+  $packed = @inet_pton($ip);
+  if ($packed === false) return false;
+  foreach ($proxies as $entry) {
+    $parts = explode('/', trim((string)$entry), 2);
+    $network = @inet_pton(trim($parts[0]));
+    if ($network === false || strlen($network) !== strlen($packed)) continue;
+    if (!isset($parts[1])) {
+      if ($network === $packed) return true;
+      continue;
+    }
+    $prefix = trim($parts[1]);
+    if (!preg_match('/^\d+$/', $prefix)) continue;
+    $bits = (int)$prefix;
+    if ($bits > strlen($packed) * 8) continue;
+    $whole = intdiv($bits, 8);
+    if ($whole > 0 && substr($network, 0, $whole) !== substr($packed, 0, $whole)) continue;
+    $rest = $bits % 8;
+    if ($rest === 0) return true;
+    $mask = (0xFF << (8 - $rest)) & 0xFF;
+    if ((ord($network[$whole]) & $mask) === (ord($packed[$whole]) & $mask)) return true;
+  }
+  return false;
+}
+
+// Get client IP for rate limiting. REMOTE_ADDR is the only address the
+// server actually observed, so it is the answer unless that peer is a
+// configured trusted proxy. Behind one, X-Forwarded-For is a chain each
+// proxy appended to: walk it right to left past trusted hops and the first
+// untrusted address is the client — anything further left was claimed by
+// that client and can be spoofed. Client-IP is never honored: no proxy
+// standardizes it, so it is pure attacker input.
 function client_ip(): string
 {
-  $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-  foreach (['HTTP_X_FORWARDED_FOR', 'HTTP_CLIENT_IP'] as $h) {
-    if (!empty($_SERVER[$h])) {
-      $first = trim(explode(',', $_SERVER[$h])[0]);
-      if (filter_var($first, FILTER_VALIDATE_IP)) {
-        $ip = $first;
-        break;
-      }
+  $peer = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+  if (!filter_var($peer, FILTER_VALIDATE_IP)) {
+    return '0.0.0.0';
+  }
+  $proxies = trusted_proxies();
+  if (!$proxies || !ip_is_trusted_proxy($peer, $proxies)) {
+    return $peer;
+  }
+  $forwarded = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+  if ($forwarded === '') {
+    return $peer;
+  }
+  $chain = [];
+  foreach (explode(',', $forwarded) as $hop) {
+    $hop = trim($hop);
+    if (!filter_var($hop, FILTER_VALIDATE_IP)) {
+      // A malformed hop breaks the chain of custody; believe none of it.
+      return $peer;
+    }
+    $chain[] = $hop;
+  }
+  for ($i = count($chain) - 1; $i >= 0; $i--) {
+    if (!ip_is_trusted_proxy($chain[$i], $proxies)) {
+      return $chain[$i];
     }
   }
-  return $ip ?: '0.0.0.0';
+  // Every hop is a trusted proxy; the leftmost is the closest to the client.
+  return $chain[0];
 }
 
 // --- Login / Logout ---
@@ -6162,9 +6267,10 @@ function handle_login(): void
     $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
     $imapCfg = $cfg['imap'];
 
-    // Brute-force protection.
+    // Brute-force protection: per IP and per account, same window and limit,
+    // so neither rotating IPs nor rotating target accounts buys more guesses.
     $ip = client_ip();
-    $failures = db_count_recent_failures($ip);
+    $failures = max(db_count_recent_failures($ip), db_count_recent_failures_for_email($email));
     if ($failures >= LOGIN_MAX_FAILURES) {
       sleep(rate_limit_sleep_seconds(min($failures, 15)));
       flash_set('error', 'Too many failed attempts. Please wait and try again.');
@@ -6212,13 +6318,13 @@ function handle_login(): void
       ) {
         db_set_setting($accountKey, $k, $v);
       }
-      db_record_login_attempt($ip, true);
+      db_record_login_attempt($ip, true, $email);
       db_prune_cache($accountKey);
       db_cleanup_login_attempts();
       flash_set('success', 'Logged in successfully.');
       redirect('?page=inbox');
     }
-    db_record_login_attempt($ip, false);
+    db_record_login_attempt($ip, false, $email);
     $errDetail = trim($imap->lastError);
     if ($errDetail !== '' && $errDetail !== 'Invalid login or unable to connect.') {
       $msg = 'Unable to connect to ' . h($imapCfg['server']) . ': ' . h($errDetail);
