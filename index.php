@@ -70,7 +70,7 @@ define('DEFAULT_SHOW_REMOTE_IMAGES', '0');
 define('LOGIN_MAX_FAILURES', 5);
 define('LOGIN_WINDOW_SECONDS', 900);       // 15 min
 define('SEARCH_CACHE_TTL_SECONDS', 604800); // 7 days
-define('SCHEMA_VERSION', 5);               // see db_migration_step()
+define('SCHEMA_VERSION', 6);               // see db_migration_step()
 define('FOLDER_LIST_TTL_SECONDS', 900);    // 15 min; LIST rarely changes
 define('UNDO_FLUSH_TRIES', 3);             // a queued message that can be neither sent nor saved
 define('SYNC_FULL_INTERVAL_SECONDS', 300); // flag reconcile cadence; STATUS catches arrivals, expunges and reads
@@ -84,7 +84,11 @@ define('SYNC_BODY_PREFETCH', 10);          // bodies fetched per sync for the ne
 define('BODY_CACHE_MAX_ROWS', 300);        // bodies kept per user
 define('BODY_CACHE_MAX_TOTAL', 50 * 1024 * 1024); // bytes of ciphertext kept per user
 define('BODY_CACHE_MAX_BYTES', 1024 * 1024); // a body above this is served, never stored
-define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: 'dev-only-change-me-32-char-key!!');
+// The built-in fallback is public (it ships in this file), so it protects
+// nothing: login_gate() refuses sign-in while it is in effect outside
+// debug/testing, rather than storing a mail password under a known key.
+define('ENCRYPTION_KEY_DEFAULT', 'dev-only-change-me-32-char-key!!');
+define('ENCRYPTION_KEY', getenv('EMMMAIL_ENCRYPTION_KEY') ?: ENCRYPTION_KEY_DEFAULT);
 
 $dbPath = getenv('EMMMAIL_DB_PATH') ?: __DIR__ . '/emmmail.sqlite';
 
@@ -126,17 +130,18 @@ function h($s)
 }
 
 // Encrypt a value for storage in the session (used for the mail password).
-// Returns [ciphertext, nonce] base64 pairs joined by ':'; '' on soft failure.
+// Returns [ciphertext, nonce] base64 pairs joined by ':'. Fails closed: ''
+// when libsodium is missing, never a base64 plaintext fallback -- a copied
+// session file must not hand back the password. handle_login() refuses the
+// login in that case, so '' here is a belt to that brace.
 function session_encrypt(string $plain): string
 {
   if (!function_exists('sodium_crypto_secretbox')) {
-    return base64_encode($plain);
+    return '';
   }
-  $key = sodium_crypto_shorthash_keygen();
   // Derive a deterministic key so we can decrypt across requests using only
-  // the server secret + a per-session salt. Simpler: derive from secret.
-  $secret = ENCRYPTION_KEY;
-  $key = hash('sha256', $secret, true);
+  // the server secret.
+  $key = hash('sha256', ENCRYPTION_KEY, true);
   $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
   $cipher = sodium_crypto_secretbox($plain, $nonce, $key);
   return base64_encode($cipher) . ':' . base64_encode($nonce);
@@ -144,8 +149,10 @@ function session_encrypt(string $plain): string
 
 function session_decrypt(string $stored): string
 {
-  if (strpos($stored, ':') === false) {
-    return base64_decode($stored) ?: '';
+  // No ':' means it is not one of ours -- in particular a legacy base64
+  // plaintext value, which must not decrypt back into a password.
+  if (!function_exists('sodium_crypto_secretbox_open') || strpos($stored, ':') === false) {
+    return '';
   }
   list($cipher, $nonce) = explode(':', $stored, 2);
   $cipher = base64_decode($cipher);
@@ -257,31 +264,203 @@ function images_allowed(string $sender, bool $onByDefault, string $whitelist): b
 }
 
 /**
- * Is this a third-party URL, i.e. one that leaks a request when rendered?
- * Pure. Protocol-relative counts: '//host/x.png' is as remote as https.
+ * A mail URL as the browser will parse it. Pure.
+ *
+ * Browsers strip leading C0 controls and space, and remove tab/CR/LF anywhere,
+ * before deciding what a URL is -- so `ht<TAB>tps:` is https and
+ * `<C0> javascript:` is script. Checking the raw attribute instead lets the
+ * sender spell a URL one way for us and another for the browser. The
+ * canonical form is also what sanitize_html() emits, so what was checked is
+ * what loads. (libxml would otherwise %-escape an inner tab, turning the
+ * checked https URL back into a relative app URL.)
  */
-function url_is_remote(string $url): bool
+function mail_url_canonical(string $url): string
 {
-  return (bool)preg_match('#^\s*(?:https?:)?//#i', $url);
+  return str_replace(["\t", "\r", "\n"], '', ltrim($url, "\x00..\x20"));
 }
 
 /**
- * Strip remote url(...) references from CSS, counting what went. Pure.
- * The second image channel, live only because sanitize_html() keeps CSS now.
+ * Is this a third-party URL, i.e. one that leaks a request when rendered?
+ * Pure. Protocol-relative counts, and so do the backslash spellings:
+ * browsers resolve '\' as '/' in special-scheme URLs, so 'https:\\host/x'
+ * and '\\host/x' fetch exactly like their slash forms.
+ */
+function url_is_remote(string $url): bool
+{
+  return (bool)preg_match(
+    '#^(?:(?:https?|ftp):[/\\\\]|[/\\\\]{2}|[a-z][a-z0-9+.-]*://)#i',
+    mail_url_canonical($url)
+  );
+}
+
+/**
+ * May this href stay in a message? Pure. A positive allowlist, checked on the
+ * canonical form: web links, mailto:, tel: and in-page anchors. Everything
+ * else goes -- relative and absolute app routes (?page=logout), scheme-
+ * relative and backslash spellings, and every other scheme -- so a sender
+ * link can never point into the app itself.
+ */
+function mail_href_ok(string $url): bool
+{
+  return (bool)preg_match('~^(?:https?://|mailto:|tel:|#)~i', mail_url_canonical($url));
+}
+
+/**
+ * Decode CSS escapes, as the CSS parser does before matching a token. Pure.
+ * '\68ttps' is the identifier 'https'; '\75rl' is the function 'url'.
+ */
+function css_unescape(string $s): string
+{
+  return (string)preg_replace_callback(
+    '/\\\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|(.))/s',
+    function ($m) {
+      if (($m[1] ?? '') !== '') {
+        $cp = (int)hexdec($m[1]);
+        if ($cp === 0 || $cp > 0x10FFFF || ($cp >= 0xD800 && $cp <= 0xDFFF)) {
+          return "\u{FFFD}";
+        }
+        return mb_chr($cp, 'UTF-8');
+      }
+      // A backslash-newline is a line continuation: it vanishes.
+      return ($m[2] ?? '') !== '' ? '' : (string)($m[3] ?? '');
+    },
+    $s
+  );
+}
+
+/**
+ * The end of the CSS string starting at $i (a quote), past its closing quote.
+ * Pure. An unterminated string runs to the end, as it does for the browser.
+ */
+function css_string_end(string $css, int $i): int
+{
+  $quote = $css[$i];
+  $len = strlen($css);
+  for ($i++; $i < $len; $i++) {
+    if ($css[$i] === '\\') {
+      $i++; // an escaped character cannot close the string
+    } elseif ($css[$i] === $quote) {
+      return $i + 1;
+    }
+  }
+  return $len;
+}
+
+/**
+ * The parenthesised part of the CSS function whose '(' is at $open, and the
+ * offset just past it. Pure. Balanced, string- and escape-aware, so
+ * image-set("a)b" 1x) is one token. Unterminated runs to the end.
+ *
+ * @return array{0:string,1:int}
+ */
+function css_function_token(string $css, int $open, string $close = ')'): array
+{
+  $openChar = $css[$open];
+  $len = strlen($css);
+  $depth = 0;
+  for ($i = $open; $i < $len; $i++) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $i = css_string_end($css, $i) - 1;
+    } elseif ($c === '\\') {
+      $i++;
+    } elseif ($c === $openChar) {
+      $depth++;
+    } elseif ($c === $close && --$depth === 0) {
+      return [substr($css, $open, $i - $open + 1), $i + 1];
+    }
+  }
+  return [substr($css, $open), $len];
+}
+
+/**
+ * Strip image references from CSS while remote images are blocked, counting
+ * the remote ones held back for the reader's CTA. Pure.
+ *
+ * The rule is positive, like the src attribute: a url() may stay only when it
+ * is a cid: inline part, which makes no request. Everything else goes --
+ * backslash and relative spellings included, because a relative url()
+ * resolves into the app and opening the message would fire that GET.
+ * image-set()/cross-fade() fetch from a bare string with no url() at all, so
+ * the whole function goes. Names and schemes are compared after CSS
+ * unescaping, or '\75rl(\68ttps://…)' walks straight past a text match.
+ * Relative and other non-remote references are dropped but not counted: they
+ * are not remote images, and counting them would make the CTA offer to load
+ * an app route.
  */
 function css_strip_remote_urls(string $css, int &$blocked): string
 {
-  return (string)preg_replace_callback(
-    '/url\(\s*([\'"]?)([^\'")]+)\1\s*\)/i',
-    function ($m) use (&$blocked) {
-      if (!url_is_remote($m[2])) {
-        return $m[0];
+  $out = '';
+  $len = strlen($css);
+  $i = 0;
+  while ($i < $len) {
+    $c = $css[$i];
+    if ($c === '"' || $c === "'") {
+      $end = css_string_end($css, $i);
+      $out .= substr($css, $i, $end - $i);
+      $i = $end;
+      continue;
+    }
+    // sanitize_css() removes @import/@charset/@namespace spelled plainly;
+    // an escaped spelling ('@\69mport') is the same at-rule to the parser.
+    if ($c === '@' && preg_match('/\G@((?:\\\\.|[a-zA-Z0-9_-])+)/s', $css, $m, 0, $i)
+      && in_array(strtolower(css_unescape($m[1])), ['import', 'charset', 'namespace'], true)) {
+      $i += strlen($m[0]);
+      while ($i < $len) {
+        if ($css[$i] === '"' || $css[$i] === "'") {
+          $i = css_string_end($css, $i);
+        } elseif ($css[$i] === ';') {
+          $i++;
+          break;
+        } elseif ($css[$i] === '{') {
+          [, $i] = css_function_token($css, $i, '}');
+          break;
+        } elseif ($css[$i] === '}') {
+          break; // the enclosing rule's close is not ours to eat
+        } else {
+          $i++;
+        }
       }
-      $blocked++;
-      return 'none';
-    },
-    $css
-  );
+      continue;
+    }
+    if ((ctype_alpha($c) || $c === '_' || $c === '-' || $c === '\\' || ord($c) >= 0x80)
+      && preg_match('/\G(?:\\\\.|[a-zA-Z_\x80-\xff-])(?:\\\\.|[a-zA-Z0-9_\x80-\xff-])*/s', $css, $m, 0, $i)) {
+      $ident = $m[0];
+      $after = $i + strlen($ident);
+      $name = strtolower(css_unescape($ident));
+      if (($css[$after] ?? '') === '('
+        && in_array($name, ['url', 'image', 'image-set', '-webkit-image-set', 'cross-fade', '-webkit-cross-fade'], true)) {
+        [$token, $end] = css_function_token($css, $after);
+        if ($name === 'url') {
+          $inner = trim(substr($token, 1, str_ends_with($token, ')') ? -1 : null));
+          if (strlen($inner) >= 2 && ($inner[0] === '"' || $inner[0] === "'")
+            && str_ends_with($inner, $inner[0])) {
+            $inner = substr($inner, 1, -1);
+          }
+          $ref = css_unescape($inner);
+          if (stripos(mail_url_canonical($ref), 'cid:') === 0) {
+            $out .= $ident . $token;
+          } else {
+            if (url_is_remote($inner) || url_is_remote($ref)) {
+              $blocked++;
+            }
+            $out .= 'none';
+          }
+        } else {
+          $blocked++;
+          $out .= 'none';
+        }
+        $i = $end;
+        continue;
+      }
+      $out .= $ident;
+      $i = $after;
+      continue;
+    }
+    $out .= $c;
+    $i++;
+  }
+  return $out;
 }
 
 /**
@@ -471,21 +650,37 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
               continue;
             }
           }
-          if ($name === 'href' || $name === 'src' || $name === 'background') {
-            if (preg_match('#^\s*(javascript|vbscript|data)\s*:#i', (string)$val)) {
+          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
+          // Links are a positive allowlist on the canonical form (see
+          // mail_href_ok()): a relative or backslash href resolves into the
+          // app, and must not survive however the image gate is set.
+          if ($name === 'href' && in_array('href', $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (!mail_href_ok($val)) {
               continue;
             }
           }
-          // Third-party image references are held aside, not dropped: the reader
-          // offers to load them, and width/height stay so the layout holds.
-          if ($blockRemote && ($name === 'src' || $name === 'background') && url_is_remote((string)$val)) {
-            $blocked++;
-            if ($name === 'src') {
-              $attrs['data-blocked-src'] = $val;
+          if (($name === 'src' || $name === 'background') && in_array($name, $permitted, true)) {
+            $val = mail_url_canonical((string)$val);
+            if (preg_match('#^(?:javascript|vbscript|data):#i', $val)) {
+              continue;
             }
-            continue;
+            // While blocking, only a cid: inline part may load -- it makes no
+            // request. A remote reference is held aside, not dropped: the
+            // reader offers to load it, and width/height stay so the layout
+            // holds. Anything else (relative app routes, backslash-relative
+            // spellings, other schemes) is dropped outright and not counted,
+            // or the CTA would offer to fire an app GET on "show images".
+            if ($blockRemote && stripos($val, 'cid:') !== 0) {
+              if (url_is_remote($val)) {
+                $blocked++;
+                if ($name === 'src') {
+                  $attrs['data-blocked-src'] = $val;
+                }
+              }
+              continue;
+            }
           }
-          $permitted = array_merge($globalAttrs, $allowedAttrs[$tag] ?? []);
           if (in_array($name, $permitted, true)) {
             $attrs[$name] = $val;
           }
@@ -498,13 +693,12 @@ function sanitize_html($html, bool $blockRemote = false, ?int &$blocked = null)
           $child->setAttribute($name, $val);
         }
         // A web link opens in a new tab: the frame allows popups that escape the
-        // sandbox. Only a real http(s) URL, checked as saveHTML() writes it:
-        // libxml strips the leading space/tab/CR/LF and %-escapes an inner tab,
-        // so `ht&#9;tps:` goes out as a RELATIVE app URL and must get no target.
-        // Anchors, relative and mailto: links keep their in-frame behaviour.
+        // sandbox. Only a real http(s):// URL gets one -- the href above is
+        // already canonicalised and allowlisted, so this is the URL the
+        // browser will parse. Anchors and mailto:/tel: keep in-frame behaviour.
         if (
           $tag === 'a' && isset($attrs['href'])
-          && preg_match('#^https?://#i', ltrim((string)$attrs['href'], " \t\r\n"))
+          && preg_match('#^https?://#i', (string)$attrs['href'])
         ) {
           $child->setAttribute('target', '_blank');
           $child->setAttribute('rel', 'noopener noreferrer');
@@ -1039,6 +1233,20 @@ function csrf_page_token(): string
     $_SESSION['__mail_csrf'] = csrf_generate();
   }
   return $_SESSION['__mail_csrf'];
+}
+
+// Start the authenticated session from nothing. Regenerating the id alone
+// (fixation protection) kept every pre-auth value: with a planted session
+// cookie, a queued undo-send could flush as the victim, and the CSRF secret
+// survived the privilege change. Clear first, regenerate, then mint a fresh
+// CSRF token; handle_login() sets the auth fields after this returns.
+function login_session_reset(): void
+{
+  $_SESSION = [];
+  if (session_status() === PHP_SESSION_ACTIVE) {
+    session_regenerate_id(true);
+  }
+  csrf_page_token();
 }
 
 // Parse PHP ini shorthand like '8M', '512K', '1G' into bytes. Returns 0 for
@@ -1812,6 +2020,24 @@ function db_migration_step(PDO $pdo, int $version): void
         ON message_bodies(user_email, fetched_at)");
       break;
 
+    case 6:
+      // Per-account login throttle: attempts now carry the normalized email
+      // they targeted, so guessing one account from many IPs still trips the
+      // limit. Rows from before this step have no email ('') and only count
+      // toward the per-IP limit, as they did when they were recorded.
+      $pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        ip           TEXT NOT NULL,
+        email        TEXT NOT NULL DEFAULT '',
+        attempted_at INTEGER NOT NULL,
+        success      INTEGER DEFAULT 0
+    )");
+      if (!db_has_column($pdo, 'login_attempts', 'email')) {
+        $pdo->exec("ALTER TABLE login_attempts ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+      }
+      $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_email ON login_attempts(email, attempted_at)");
+      break;
+
     default:
       throw new RuntimeException('Unknown schema migration step: ' . $version);
   }
@@ -1849,6 +2075,50 @@ function db_get_all_settings($email)
     $out[$row['key']] = $row['value'];
   }
   return $out;
+}
+
+// Move rows written before account binding (keyed by the bare email) onto
+// the bound account key. Only when the server config stored with those rows
+// names this very host and port, and only before the bound identity has
+// settings of its own, so a claim can never merge over live data. The
+// caller additionally gates on a locked or preset server: a custom host is
+// chosen by whoever is signing in, and an attacker who once signed in
+// against their own server overwrote the stored config with it, so a
+// stored-config match alone would hand them the legacy rows.
+function db_claim_legacy_account(string $email, string $accountKey, string $host, int $port): bool
+{
+  if ($email === '' || $accountKey === '' || $email === $accountKey) {
+    return false;
+  }
+  $storedHost = strtolower(trim((string)db_get_setting($email, 'imap_server', '')));
+  $storedPort = (int)db_get_setting($email, 'imap_port', 0);
+  if ($storedHost === '' || $storedHost !== strtolower(trim($host)) || $storedPort !== $port) {
+    return false;
+  }
+  if (db_get_all_settings($accountKey) !== []) {
+    return false;
+  }
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $pdo->beginTransaction();
+    foreach (
+      ['settings', 'contacts', 'search_cache', 'messages', 'folder_state',
+       'folder_list_cache', 'folder_counts'] as $table
+    ) {
+      $stmt = $pdo->prepare("UPDATE $table SET user_email = ? WHERE user_email = ?");
+      $stmt->execute([$accountKey, $email]);
+    }
+    // Bodies were sealed under the old bare-email key, so moving them would
+    // only orphan undecryptable ciphertext; drop the legacy cache instead.
+    $stmt = $pdo->prepare('DELETE FROM message_bodies WHERE user_email = ?');
+    $stmt->execute([$email]);
+    $pdo->commit();
+    return true;
+  } catch (Throwable $e) {
+    if ($pdo->inTransaction()) $pdo->rollBack();
+    return false;
+  }
 }
 
 // --- Contacts CRUD ---
@@ -2992,12 +3262,19 @@ function db_set_folder_list(string $email, array $folders): bool
 }
 
 // --- Login attempts (brute-force protection) ---
-function db_record_login_attempt($ip, $success)
+// The account an attempt targeted, normalized the same way at record and at
+// count time so case/whitespace variants share one throttle bucket.
+function login_attempt_email($email): string
+{
+  return strtolower(trim((string)$email));
+}
+
+function db_record_login_attempt($ip, $success, $email = '')
 {
   $pdo = db_open();
   if (!$pdo) return;
-  $stmt = $pdo->prepare('INSERT INTO login_attempts (ip, attempted_at, success) VALUES (?, ?, ?)');
-  $stmt->execute([$ip, time(), $success ? 1 : 0]);
+  $stmt = $pdo->prepare('INSERT INTO login_attempts (ip, email, attempted_at, success) VALUES (?, ?, ?, ?)');
+  $stmt->execute([$ip, login_attempt_email($email), time(), $success ? 1 : 0]);
 }
 
 function db_count_recent_failures($ip, $windowSeconds = LOGIN_WINDOW_SECONDS)
@@ -3007,6 +3284,20 @@ function db_count_recent_failures($ip, $windowSeconds = LOGIN_WINDOW_SECONDS)
   $cutoff = time() - $windowSeconds;
   $stmt = $pdo->prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE ip = ? AND success = 0 AND attempted_at >= ?');
   $stmt->execute([$ip, $cutoff]);
+  return (int)$stmt->fetch()['c'];
+}
+
+// Same window as the per-IP count: rotating IPs must not buy more guesses at
+// one account than a single IP gets.
+function db_count_recent_failures_for_email($email, $windowSeconds = LOGIN_WINDOW_SECONDS)
+{
+  $email = login_attempt_email($email);
+  if ($email === '') return 0;
+  $pdo = db_open();
+  if (!$pdo) return 0;
+  $cutoff = time() - $windowSeconds;
+  $stmt = $pdo->prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE email = ? AND success = 0 AND attempted_at >= ?');
+  $stmt->execute([$email, $cutoff]);
   return (int)$stmt->fetch()['c'];
 }
 
@@ -3273,6 +3564,15 @@ function imap_folder_name_is_safe(string $folder): bool
   }
   // Reject any other control character, including NUL.
   return !preg_match('/[\x00-\x1F\x7F]/', $folder);
+}
+
+// A user search query interpolated into the IMAP criteria TEXT "...". Quotes
+// and backslashes would break out of the quoted string; CR/LF and the other
+// control characters would inject a second IMAP command. Strip all of them.
+// Pure, so the rule is testable without a connection.
+function imap_search_query_clean(string $query): string
+{
+  return (string)preg_replace('/[\x00-\x1F\x7F"\\\\]/', '', $query);
 }
 
 // Drive one sync for the sync endpoint. Separate from handle_sync() so it can be
@@ -3904,7 +4204,9 @@ class MailImap
     $encryption = normalize_imap_encryption($encryption);
     $verify = (IMAP_VERIFY_CERT || $encryption === 'notls') ? '' : '/novalidate-cert';
     $this->serverPrefix = '{' . $server . ':' . $port . '/imap/' . $encryption . $verify . '}';
-    if ($mailbox !== '') {
+    // An unsafe mailbox name never reaches the c-client spec; the half-open
+    // below still connects, and selectFolder() refuses the name again.
+    if ($mailbox !== '' && imap_folder_name_is_safe($mailbox)) {
       @imap_errors();
       $this->conn = @imap_open($this->serverPrefix . $mailbox, $username, $password, OP_SILENT, 1);
       $errs = @imap_errors();
@@ -3959,9 +4261,13 @@ class MailImap
     $this->disconnect();
   }
 
-  private function fullPath(string $folder): string
+  // The one place a folder name joins the c-client mailbox spec, so the one
+  // place the safety rule is enforced for every caller: an unsafe name (braces
+  // redirecting the connection, CR/LF injecting a command) yields null, and
+  // each caller refuses instead of sending anything.
+  private function fullPath(string $folder): ?string
   {
-    return $this->serverPrefix . $folder;
+    return imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null;
   }
 
   /**
@@ -3972,6 +4278,10 @@ class MailImap
    */
   public function selectFolder(string $folder, bool $force = false): bool
   {
+    if (!imap_folder_name_is_safe($folder)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     // Already selected: skip the round trip. The memo is only ever set after a
     // verified select, so a failed select can never be short-circuited into
     // looking like a success -- callers would then operate on the wrong mailbox.
@@ -4183,6 +4493,45 @@ class MailImap
     $n = strtolower($folder);
     return in_array($n, ['junk', 'spam', 'junk e-mail', 'bulk mail'], true)
       || strpos($n, 'junk') !== false || strpos($n, 'spam') !== false;
+  }
+
+  // The destructive gates (empty-folder, permanent delete) must not use the
+  // substring classifiers above: Work/Trash-2024 and NotSpam are ordinary
+  // folders, and emptying one destroys mail. These match only a resolved
+  // Trash/Junk: the folder map's exact full name when the user mapped one,
+  // or an exact known name as the final path segment (INBOX.Trash and
+  // [Gmail]/Trash count; Trash-2024 does not). Pure and static, like the
+  // classifiers, so handlers and render copy ask the same question.
+  public static function isExactTrashFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['trash', 'kosz', 'kosz na śmieci', 'deleted', 'deleted items'],
+      $folderMap['trash'] ?? null
+    );
+  }
+
+  public static function isExactJunkFolder(string $folder, ?array $folderMap = null): bool
+  {
+    return self::isExactRoleFolder(
+      $folder,
+      ['junk', 'spam', 'junk e-mail', 'bulk mail'],
+      $folderMap['spam'] ?? $folderMap['junk'] ?? null
+    );
+  }
+
+  private static function isExactRoleFolder(string $folder, array $names, $mapped): bool
+  {
+    $folder = trim($folder);
+    if ($folder === '') {
+      return false;
+    }
+    if (is_string($mapped) && trim($mapped) !== '' && strcasecmp($folder, trim($mapped)) === 0) {
+      return true;
+    }
+    $parts = preg_split('#[./]#', $folder) ?: [];
+    $last = trim((string)end($parts));
+    return $last !== '' && in_array(mb_strtolower($last, 'UTF-8'), $names, true);
   }
 
   public static function isArchiveFolder(string $folder): bool
@@ -4651,7 +5000,7 @@ class MailImap
     if (!$this->selectFolder($folder)) {
       return ['emails' => [], 'total' => 0, 'pages' => 0, 'current_page' => $page, 'query' => $query];
     }
-    $escaped = str_replace(['"', '\\'], '', $query);
+    $escaped = imap_search_query_clean($query);
     // Single TEXT search (covers subject, from, body) with UTF-8 charset.
     // Message numbers, not SE_UID: see getEmails() on the FT_UID cost.
     $msgnos = @imap_search($this->conn, 'TEXT "' . $escaped . '"', SE_FREE, 'UTF-8');
@@ -4741,6 +5090,12 @@ class MailImap
 
   public function moveManyToFolder(array $uids, string $dest): int
   {
+    // The destination is a mailbox name like any other: refuse an unsafe one
+    // here, in the one mover, rather than trusting every caller to check.
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return 0;
+    }
     $uids = array_values(array_filter($uids, function ($n) {
       return is_int($n) && $n > 0;
     }));
@@ -4756,6 +5111,10 @@ class MailImap
 
   public function moveToFolder(int $uid, string $dest): bool
   {
+    if (!imap_folder_name_is_safe($dest)) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     if ($uid < 1) {
       return false; // imap_msgno() throws below 1
     }
@@ -4810,7 +5169,12 @@ class MailImap
 
   public function appendToFolder(string $folder, string $rawMessage, string $flags = '\\Seen'): bool
   {
-    return (bool)@imap_append($this->conn, $this->fullPath($folder), $rawMessage, $flags);
+    $path = $this->fullPath($folder);
+    if ($path === null || !$this->conn) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
+    return (bool)@imap_append($this->conn, $path, $rawMessage, $flags);
   }
 
   // --- Mailbox management ---
@@ -4822,8 +5186,13 @@ class MailImap
 
   public function createFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_createmailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_createmailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -4834,8 +5203,13 @@ class MailImap
 
   public function deleteFolder(string $folder): bool
   {
+    $path = $this->fullPath($folder);
+    if ($path === null) {
+      $this->lastError = 'Invalid folder name.';
+      return false;
+    }
     @imap_errors();
-    $ok = (bool)@imap_deletemailbox($this->conn, $this->fullPath($folder));
+    $ok = (bool)@imap_deletemailbox($this->conn, $path);
     $this->folderCache = null;
     if (!$ok) {
       $errs = @imap_errors();
@@ -4857,10 +5231,11 @@ class MailImap
    */
   public function statusFor(string $folder): ?array
   {
-    if (!$this->conn) {
+    $path = $this->fullPath($folder);
+    if (!$this->conn || $path === null) {
       return null;
     }
-    $s = @imap_status($this->conn, $this->fullPath($folder), SA_ALL);
+    $s = @imap_status($this->conn, $path, SA_ALL);
     if (!$s) {
       return null;
     }
@@ -4892,7 +5267,7 @@ class MailImap
    */
   public function storageQuota(string $mailbox = 'INBOX'): ?array
   {
-    if (!$this->conn || !function_exists('imap_get_quotaroot')) {
+    if (!$this->conn || !function_exists('imap_get_quotaroot') || !imap_folder_name_is_safe($mailbox)) {
       return null;
     }
     @imap_errors();
@@ -5306,15 +5681,183 @@ function server_presets(): array
   ];
 }
 
+// SSRF guard for user-supplied mail hosts. The login form's custom fields --
+// and the host derived from the email domain when they are blank -- are
+// attacker-controlled before authentication, so by default they may only
+// reach a public address on a standard mail port. Presets and the operator's
+// server lock are exempt: those hosts are operator-chosen, not posted (see
+// resolve_mail_config()). A LAN mail server is an explicit operator opt-in.
+// Read at call time, like server_lock(), so the tests can putenv().
+//
+// Residual risk: the check resolves the name, then c-client / the SMTP stream
+// resolve it again to connect, so a hostile DNS answer that changes between
+// the two lookups (rebinding) is not fully excluded. Closing that needs
+// connecting to the validated address while keeping TLS SNI/cert checks on
+// the name, which ext-imap cannot express.
+function mail_private_hosts_allowed(): bool
+{
+  return getenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS') === '1';
+}
+
+// Is $ip inside $cidr? Same address family only; anything unparseable is out.
+function ip_in_cidr(string $ip, string $cidr): bool
+{
+  [$network, $bits] = array_pad(explode('/', $cidr, 2), 2, '');
+  $ipBin = @inet_pton(trim($ip));
+  $netBin = @inet_pton(trim($network));
+  if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin)) {
+    return false;
+  }
+  $bits = (int)$bits;
+  $bytes = intdiv($bits, 8);
+  if ($bytes > 0 && substr($ipBin, 0, $bytes) !== substr($netBin, 0, $bytes)) {
+    return false;
+  }
+  $rest = $bits % 8;
+  if ($rest === 0) {
+    return true;
+  }
+  $mask = (0xFF << (8 - $rest)) & 0xFF;
+  return (ord($ipBin[$bytes]) & $mask) === (ord($netBin[$bytes]) & $mask);
+}
+
+// A globally routable unicast address: not private, loopback, link-local
+// (cloud metadata included), CGNAT, documentation, benchmarking, multicast,
+// or reserved, in either family. IPv4-mapped / NAT64 IPv6 is judged by the
+// IPv4 address it embeds.
+function ip_is_public(string $ip): bool
+{
+  $ip = trim($ip, " \t[]");
+  $bin = @inet_pton($ip);
+  if ($bin === false) {
+    return false;
+  }
+  if (strlen($bin) === 16) {
+    // ::ffff:a.b.c.d (v4-mapped) and 64:ff9b::a.b.c.d (NAT64 well-known).
+    if (substr($bin, 0, 12) === "\0\0\0\0\0\0\0\0\0\0\xFF\xFF"
+      || substr($bin, 0, 12) === "\0\x64\xFF\x9B\0\0\0\0\0\0\0\0") {
+      return ip_is_public((string)inet_ntop(substr($bin, 12)));
+    }
+    foreach ([
+      '::/96',          // unspecified, loopback, v4-compatible
+      '64:ff9b:1::/48', // local-use NAT64
+      '100::/64',       // discard-only
+      '2001::/32',      // Teredo
+      '2001:2::/48',    // benchmarking
+      '2001:db8::/32',  // documentation
+      '2001:20::/28',   // ORCHIDv2
+      '2002::/16',      // 6to4
+      '3fff::/20',      // documentation
+      '5f00::/16',      // SRv6 SIDs
+      'fc00::/7',       // unique-local
+      'fe80::/10',      // link-local
+      'ff00::/8',       // multicast
+    ] as $cidr) {
+      if (ip_in_cidr($ip, $cidr)) return false;
+    }
+    return true;
+  }
+  foreach ([
+    '0.0.0.0/8',       // "this host on this network"
+    '10.0.0.0/8',      // private
+    '100.64.0.0/10',   // CGNAT shared address space
+    '127.0.0.0/8',     // loopback
+    '169.254.0.0/16',  // link-local, cloud metadata included
+    '172.16.0.0/12',   // private
+    '192.0.0.0/24',    // IETF protocol assignments
+    '192.0.2.0/24',    // TEST-NET-1
+    '192.88.99.0/24',  // deprecated 6to4 relay
+    '192.168.0.0/16',  // private
+    '198.18.0.0/15',   // benchmarking
+    '198.51.100.0/24', // TEST-NET-2
+    '203.0.113.0/24',  // TEST-NET-3
+    '224.0.0.0/4',     // multicast
+    '240.0.0.0/4',     // reserved, broadcast included
+  ] as $cidr) {
+    if (ip_in_cidr($ip, $cidr)) return false;
+  }
+  return true;
+}
+
+// Every A/AAAA address a host resolves to, literal IPs included. Union of the
+// system resolver (which honours /etc/hosts and follows CNAMEs) and a DNS
+// query for AAAA, which gethostbynamel() never returns.
+function mail_host_addresses(string $host): array
+{
+  $host = rtrim(trim($host, " \t[]"), '.');
+  if (@inet_pton($host) !== false) {
+    return [$host];
+  }
+  $addrs = gethostbynamel($host) ?: [];
+  foreach (@dns_get_record($host, DNS_A | DNS_AAAA) ?: [] as $record) {
+    if (!empty($record['ip'])) $addrs[] = $record['ip'];
+    if (!empty($record['ipv6'])) $addrs[] = $record['ipv6'];
+  }
+  return array_values(array_unique($addrs));
+}
+
+// Public only when the host resolves and *every* answer is public: a mixed
+// answer is exactly how a name round-robins onto an internal address.
+// $resolver (host -> address list) is injectable so tests stay hermetic.
+function mail_host_is_public(string $host, ?callable $resolver = null): bool
+{
+  $host = rtrim(strtolower(trim($host, " \t[]")), '.');
+  if ($host === '' || $host === 'localhost' || substr($host, -10) === '.localhost') {
+    return false;
+  }
+  if (@inet_pton($host) !== false) {
+    return ip_is_public($host);
+  }
+  $addrs = $resolver !== null ? $resolver($host) : mail_host_addresses($host);
+  if (!$addrs) {
+    return false;
+  }
+  foreach ($addrs as $addr) {
+    if (!ip_is_public((string)$addr)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Why a user-supplied config may not be connected to, or '' when it may. The
+// reason names the host/port for the server log; handle_login() shows the
+// unauthenticated user a generic error instead, so this is no oracle.
+function mail_config_error(array $cfg, ?callable $resolver = null): string
+{
+  $allowedPorts = ['imap' => [993, 143], 'smtp' => [587, 465, 25]];
+  foreach ($allowedPorts as $proto => $ports) {
+    $server = (string)($cfg[$proto]['server'] ?? '');
+    $port = (int)($cfg[$proto]['port'] ?? 0);
+    if ($port < 1 || $port > 65535) {
+      return "$proto port $port for $server is out of range";
+    }
+    if (mail_private_hosts_allowed()) {
+      continue;
+    }
+    if (!in_array($port, $ports, true)) {
+      return "$proto port $port for $server is not a standard mail port";
+    }
+    if (!mail_host_is_public($server, $resolver)) {
+      return "$proto host $server does not resolve to a public address";
+    }
+  }
+  return '';
+}
+
 // Resolve a concrete IMAP/SMTP config from login form input. Accepts either a
 // preset key (imap/smtp values looked up) or explicit custom fields. Blank
 // server falls back to the address domain with default ports/encryption.
-function resolve_mail_config(array $post, string $email): array
+// 'error' is '' when the config may be connected to. A preset is
+// operator-chosen and exempt from the SSRF guard; custom fields and the
+// domain-derived fallback are not, so they are checked here.
+function resolve_mail_config(array $post, string $email, ?callable $resolver = null): array
 {
   $presets = server_presets();
   $cfg = [
     'imap' => ['server' => '', 'port' => MAIL_IMAP_PORT, 'enc' => normalize_imap_encryption(IMAP_ENCRYPTION)],
     'smtp' => ['server' => '', 'port' => MAIL_SMTP_PORT, 'enc' => normalize_smtp_encryption(SMTP_ENCRYPTION)],
+    'error' => '',
   ];
 
   $preset = strtolower(trim($post['preset'] ?? ''));
@@ -5341,6 +5884,9 @@ function resolve_mail_config(array $post, string $email): array
     if ($cfg[$proto]['server'] === '') {
       $cfg[$proto]['server'] = mail_host_for($email);
     }
+  }
+  if (!($preset !== '' && isset($presets[$preset]))) {
+    $cfg['error'] = mail_config_error($cfg, $resolver);
   }
   return $cfg;
 }
@@ -5410,11 +5956,37 @@ function email_domain_allowed(string $email): bool
   return in_array(strtolower(trim(substr($email, $at + 1))), $domains, true);
 }
 
+// Refusal for a sign-in that would store the mail password under the public
+// default encryption key. Pure, so the matrix is testable: a configured key
+// always passes, and debug/testing keep the zero-config dev flow working.
+// Production (neither flag) fails closed until the operator sets a key.
+function default_encryption_key_refusal(bool $isDefault, bool $debug, bool $testing): string
+{
+  if (!$isDefault || $debug || $testing) {
+    return '';
+  }
+  return 'Sign-in is unavailable: EMMMAIL_ENCRYPTION_KEY is not configured '
+    . 'on the server. Please contact your administrator.';
+}
+
 // The refusals handle_login() makes before the rate limiter and before any IMAP
-// connection: a lock that cannot be resolved, or a domain off the list. Returns
-// '' when the attempt may go ahead.
+// connection: a lock that cannot be resolved, a domain off the list, or the
+// public default encryption key in production. Returns '' when the attempt
+// may go ahead.
 function login_gate(string $email): string
 {
+  $keyRefusal = default_encryption_key_refusal(
+    ENCRYPTION_KEY === ENCRYPTION_KEY_DEFAULT,
+    APP_DEBUG,
+    defined('EMMMAIL_TESTING')
+  );
+  if ($keyRefusal !== '') {
+    error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset, so the '
+      . 'public default key would protect the session password. Set '
+      . 'EMMMAIL_ENCRYPTION_KEY to a long random secret (e.g. openssl rand -hex 32) '
+      . 'in the server environment and restart.');
+    return $keyRefusal;
+  }
   $lock = server_lock();
   if ($lock['error'] !== '') {
     return $lock['error'];
@@ -5461,9 +6033,41 @@ function require_login(): void
   }
 }
 
-function current_user(): ?string
+// The local identity: every table is keyed by this, never by the bare
+// email. The address alone proves nothing -- anyone can run an IMAP server
+// that accepts any password for a victim's address -- so the identity is
+// bound to the server that authenticated it: normalized email, IMAP host
+// and port. The same address on another server is another, empty account.
+function account_key(string $email, string $host, int $port): string
+{
+  return strtolower(trim($email)) . '|' . strtolower(trim($host)) . '|' . $port;
+}
+
+// The real address, as posted at login: for display, the From identity and
+// the IMAP/SMTP username. Never a database key.
+function current_email(): ?string
 {
   return $_SESSION['email'] ?? null;
+}
+
+// The bound account key for this session, set at login. A session from
+// before binding still carries its mail config, so the key is derived from
+// that; only a session with no server bound at all (the tests) falls back
+// to the bare email.
+function current_user(): ?string
+{
+  if (!empty($_SESSION['account_key'])) {
+    return $_SESSION['account_key'];
+  }
+  $email = current_email();
+  if (!$email) {
+    return null;
+  }
+  $ic = imap_config();
+  if (!empty($ic['server'])) {
+    return account_key($email, (string)$ic['server'], (int)$ic['port']);
+  }
+  return $email;
 }
 
 // Build an IMAP connection for the logged-in user (or fail to login).
@@ -5475,7 +6079,8 @@ function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?Ma
   if (empty($_SESSION['email']) || empty($_SESSION['pass'])) {
     return null;
   }
-  $email = $_SESSION['email'];
+  // The IMAP username is the real address; local data hangs off current_user().
+  $email = (string)current_email();
   $pass  = session_decrypt($_SESSION['pass']);
   $ic    = imap_config();
   $mailbox = imap_folder_name_is_safe($folder) ? $folder : '';
@@ -5488,7 +6093,7 @@ function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?Ma
     redirect('?page=logout');
   }
   // Apply user-defined folder role mapping when available.
-  $folderMap = json_decode((string)db_get_setting($email, 'protected_folders', '{}'), true);
+  $folderMap = json_decode((string)db_get_setting(current_user(), 'protected_folders', '{}'), true);
   if (is_array($folderMap) && $folderMap !== []) {
     $imap->setFolderMap($folderMap);
   }
@@ -5563,9 +6168,12 @@ function folder_map_clean(array $decoded): array
 // identity has none. An alias never borrows the account signature. The
 // quote/forward builder supplies the single blank line under it, so this must
 // not add one too — that is what left a gap between the signature and the quote.
-function signature_prefix(string $address, string $me): string
+// $me is the account key the settings are stored under; $email is the real
+// account address $address is compared against. They are one and the same
+// only in a session with no server bound, hence the fallback.
+function signature_prefix(string $address, string $me, ?string $email = null): string
 {
-  if (strcasecmp($address, $me) === 0) {
+  if (strcasecmp($address, $email ?? $me) === 0) {
     return trim((string)db_get_setting($me, 'signature', ''));
   }
   $map = json_decode((string)db_get_setting($me, 'send_as_signatures', '{}'), true);
@@ -5672,13 +6280,16 @@ function send_as_signatures_clean(array $aliases, $for, $text): array
 
 /**
  * Every identity this account can send as, primary first. Reads the DB directly:
- * the $me argument must be honoured, not replaced by the session user.
+ * the $me argument (the account key) must be honoured, not replaced by the
+ * session user. $email is the real account address the primary identity
+ * names; it defaults to $me for a session with no server bound.
  */
-function send_as_identities(string $me): array
+function send_as_identities(string $me, ?string $email = null): array
 {
-  $display = (string)db_get_setting($me, 'display_name', strstr($me, '@', true) ?: $me);
-  $out = [['address' => $me, 'name' => $display]];
-  foreach (send_as_parse((string)db_get_setting($me, 'send_as', ''), $me) as $alias) {
+  $email = $email ?? $me;
+  $display = (string)db_get_setting($me, 'display_name', strstr($email, '@', true) ?: $email);
+  $out = [['address' => $email, 'name' => $display]];
+  foreach (send_as_parse((string)db_get_setting($me, 'send_as', ''), $email) as $alias) {
     $out[] = $alias;
   }
   return $out;
@@ -5762,20 +6373,86 @@ function own_identity_addresses(array $identities): array
   return $out;
 }
 
-// Get client IP for rate limiting.
+// Proxies whose X-Forwarded-For may be believed, from EMMMAIL_TRUSTED_PROXIES
+// (comma/whitespace-separated IPs and CIDRs, IPv4 or IPv6). Empty by default:
+// a forwarding header from an untrusted peer is attacker-controlled, and
+// trusting it let a guesser rotate the header to dodge the login rate limit.
+// Read at call time, like server_lock(), so the tests can putenv().
+function trusted_proxies(): array
+{
+  $out = [];
+  foreach (preg_split('/[\s,]+/', trim((string)getenv('EMMMAIL_TRUSTED_PROXIES'))) as $entry) {
+    if ($entry !== '') $out[] = $entry;
+  }
+  return $out;
+}
+
+// Is $ip inside any trusted-proxy entry (an exact IP or a CIDR range)?
+// Malformed entries and cross-family comparisons never match: a typo in the
+// operator's list must fail closed, not widen trust.
+function ip_is_trusted_proxy(string $ip, array $proxies): bool
+{
+  $packed = @inet_pton($ip);
+  if ($packed === false) return false;
+  foreach ($proxies as $entry) {
+    $parts = explode('/', trim((string)$entry), 2);
+    $network = @inet_pton(trim($parts[0]));
+    if ($network === false || strlen($network) !== strlen($packed)) continue;
+    if (!isset($parts[1])) {
+      if ($network === $packed) return true;
+      continue;
+    }
+    $prefix = trim($parts[1]);
+    if (!preg_match('/^\d+$/', $prefix)) continue;
+    $bits = (int)$prefix;
+    if ($bits > strlen($packed) * 8) continue;
+    $whole = intdiv($bits, 8);
+    if ($whole > 0 && substr($network, 0, $whole) !== substr($packed, 0, $whole)) continue;
+    $rest = $bits % 8;
+    if ($rest === 0) return true;
+    $mask = (0xFF << (8 - $rest)) & 0xFF;
+    if ((ord($network[$whole]) & $mask) === (ord($packed[$whole]) & $mask)) return true;
+  }
+  return false;
+}
+
+// Get client IP for rate limiting. REMOTE_ADDR is the only address the
+// server actually observed, so it is the answer unless that peer is a
+// configured trusted proxy. Behind one, X-Forwarded-For is a chain each
+// proxy appended to: walk it right to left past trusted hops and the first
+// untrusted address is the client — anything further left was claimed by
+// that client and can be spoofed. Client-IP is never honored: no proxy
+// standardizes it, so it is pure attacker input.
 function client_ip(): string
 {
-  $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-  foreach (['HTTP_X_FORWARDED_FOR', 'HTTP_CLIENT_IP'] as $h) {
-    if (!empty($_SERVER[$h])) {
-      $first = trim(explode(',', $_SERVER[$h])[0]);
-      if (filter_var($first, FILTER_VALIDATE_IP)) {
-        $ip = $first;
-        break;
-      }
+  $peer = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+  if (!filter_var($peer, FILTER_VALIDATE_IP)) {
+    return '0.0.0.0';
+  }
+  $proxies = trusted_proxies();
+  if (!$proxies || !ip_is_trusted_proxy($peer, $proxies)) {
+    return $peer;
+  }
+  $forwarded = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+  if ($forwarded === '') {
+    return $peer;
+  }
+  $chain = [];
+  foreach (explode(',', $forwarded) as $hop) {
+    $hop = trim($hop);
+    if (!filter_var($hop, FILTER_VALIDATE_IP)) {
+      // A malformed hop breaks the chain of custody; believe none of it.
+      return $peer;
+    }
+    $chain[] = $hop;
+  }
+  for ($i = count($chain) - 1; $i >= 0; $i--) {
+    if (!ip_is_trusted_proxy($chain[$i], $proxies)) {
+      return $chain[$i];
     }
   }
-  return $ip ?: '0.0.0.0';
+  // Every hop is a trusted proxy; the leftmost is the closest to the client.
+  return $chain[0];
 }
 
 // --- Login / Logout ---
@@ -5803,32 +6480,68 @@ function handle_login(): void
       exit;
     }
 
-    $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
-    $imapCfg = $cfg['imap'];
+    // The password lives in the session, encrypted with libsodium. Without
+    // the extension there is nowhere safe to keep it, so refuse the login
+    // rather than store it recoverably -- before it is sent anywhere.
+    if (!function_exists('sodium_crypto_secretbox') && !defined('EMMMAIL_TESTING')) {
+      flash_set('error', 'Server misconfiguration: the PHP libsodium extension is required to sign in.');
+      render_login();
+      exit;
+    }
 
-    // Brute-force protection.
+    // Brute-force protection, before any resolution or connection attempt.
     $ip = client_ip();
-    $failures = db_count_recent_failures($ip);
+    $failures = max(db_count_recent_failures($ip), db_count_recent_failures_for_email($email));
     if ($failures >= LOGIN_MAX_FAILURES) {
       sleep(rate_limit_sleep_seconds(min($failures, 15)));
       flash_set('error', 'Too many failed attempts. Please wait and try again.');
       redirect('?page=login');
     }
 
+    // One generic refusal for every failure below: host, errno, and banner
+    // detail would make this an oracle for probing internal addresses. The
+    // detail goes to the server log instead.
+    $genericError = 'Invalid login or unable to connect.';
+    $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
+    if (!empty($cfg['error'])) {
+      db_record_login_attempt($ip, false, $email);
+      error_log('emmmail: login refused: ' . preg_replace('/\s+/', ' ', $cfg['error']));
+      flash_set('error', $genericError);
+      render_login();
+      exit;
+    }
+    unset($cfg['error']);
+    $imapCfg = $cfg['imap'];
+
     $imap = new MailImap($imapCfg['server'], $imapCfg['port'], $email, $password, $imapCfg['enc']);
     if ($imap->isConnected()) {
       $imap->disconnect();
-      // Session fixation protection: new session id after auth.
-      session_regenerate_id(true);
+      // Nothing pre-auth survives: clear the session, regenerate the id
+      // (fixation protection) and mint a fresh CSRF token, then set auth.
+      login_session_reset();
       $_SESSION['logged_in'] = true;
       $_SESSION['email']     = $email;
       $_SESSION['pass']      = session_encrypt($password);
-      // The body cache key: derived from the password, kept like it. Null when
-      // libsodium is missing, which means no body cache at all.
-      $bodyKey = body_key_derive($password, $email);
+      // Bind the local identity to the server that just authenticated this
+      // address (see account_key()). Everything local hangs off this key.
+      $accountKey = account_key($email, (string)$cfg['imap']['server'], (int)$cfg['imap']['port']);
+      $_SESSION['account_key'] = $accountKey;
+      // Rows from before binding are claimed only on a locked or preset
+      // server, never a custom host the signer chose (see
+      // db_claim_legacy_account()). Anything else stays orphaned.
+      $preset = is_string($_POST['preset'] ?? null) ? strtolower(trim($_POST['preset'])) : '';
+      $trustedServer = server_lock()['locked'] || isset(server_presets()[$preset]);
+      if ($trustedServer) {
+        db_claim_legacy_account($email, $accountKey, (string)$cfg['imap']['server'], (int)$cfg['imap']['port']);
+      }
+      // The body cache key: derived from the password, kept like it, and
+      // salted with the bound identity so a foreign server derives another.
+      // Null when libsodium is missing, which means no body cache at all.
+      $bodyKey = body_key_derive($password, $accountKey);
       $_SESSION['body_key']  = $bodyKey === null ? '' : session_encrypt($bodyKey);
       $_SESSION['mail_config'] = $cfg;
-      // Persist the config so the next login can prefill it.
+      // Persist the config under the bound identity, so one identity can
+      // never overwrite (or prefill from) another's server settings.
       foreach (
         [
           'imap_server' => $cfg['imap']['server'],
@@ -5839,22 +6552,18 @@ function handle_login(): void
           'smtp_enc' => $cfg['smtp']['enc']
         ] as $k => $v
       ) {
-        db_set_setting($email, $k, $v);
+        db_set_setting($accountKey, $k, $v);
       }
-      db_record_login_attempt($ip, true);
-      db_prune_cache($email);
+      db_record_login_attempt($ip, true, $email);
+      db_prune_cache($accountKey);
       db_cleanup_login_attempts();
       flash_set('success', 'Logged in successfully.');
       redirect('?page=inbox');
     }
-    db_record_login_attempt($ip, false);
-    $errDetail = trim($imap->lastError);
-    if ($errDetail !== '' && $errDetail !== 'Invalid login or unable to connect.') {
-      $msg = 'Unable to connect to ' . h($imapCfg['server']) . ': ' . h($errDetail);
-    } else {
-      $msg = 'Invalid login or unable to connect.';
-    }
-    flash_set('error', $msg);
+    db_record_login_attempt($ip, false, $email);
+    error_log('emmmail: login failed via ' . preg_replace('/\s+/', ' ',
+      $imapCfg['server'] . ':' . $imapCfg['port'] . ': ' . trim($imap->lastError)));
+    flash_set('error', $genericError);
     render_login();
     exit;
   }
@@ -5928,6 +6637,7 @@ function folder_listing_data(string $folder): array
 // The render payload render_inbox()/view_mailbox() expect, for one folder.
 function folder_listing_view_data(array $data, string $folder, string $title): array
 {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   return [
     'emails'         => $data['emails'],
     'total'          => $data['total'],
@@ -5936,12 +6646,14 @@ function folder_listing_view_data(array $data, string $folder, string $title): a
     'current_folder' => $folder,
     'title'          => $title,
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    // Exact, not substring: these flags offer Empty/Restore and hide Spam,
+    // so Work/Trash-2024 and NotSpam must not carry them.
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'threads'        => !empty($data['threads']),
     'folders'        => $data['folders'],
-    'folder_map'     => json_decode((string)user_setting('protected_folders', '{}'), true) ?: null,
+    'folder_map'     => $folderMap,
     'search_query'   => '',
     'last_sync_ts'   => $data['last_sync_ts'],
   ];
@@ -6038,7 +6750,7 @@ function handle_read(): void
     $moveOptions = move_target_options(cached_folder_list((string)$me), $folder);
     json_out([
       'ok'   => true,
-      'html' => view_message_actions($email, $uid, $folder, (string)$me, $moveOptions, false, own_identity_addresses(send_as_identities((string)$me)))
+      'html' => view_message_actions($email, $uid, $folder, (string)current_email(), $moveOptions, false, own_identity_addresses(send_as_identities((string)$me, current_email())))
         . view_message_body($email, $uid, $folder, $opts + ['no_title' => true]),
     ]);
   }
@@ -6161,10 +6873,11 @@ function handle_compose(): void
     return;
   }
   $me = (string)current_user();
-  $identities = send_as_identities($me);
-  $sigPrefix = signature_prefix($me, $me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
+  $sigPrefix = signature_prefix($addr, $me, $addr);
   render_compose([
-    'from'        => $me,
+    'from'        => $addr,
     'identities'  => $identities,
     'to'          => '',
     'subject'     => '',
@@ -6203,9 +6916,10 @@ function handle_edit_draft(int $uid): void
     unset($_SESSION['forward_src']);
   }
   $me = (string)current_user();
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   render_compose([
-    'from'        => identity_resolve((string)($email['from_address'] ?? ''), $identities, $me)['address'],
+    'from'        => identity_resolve((string)($email['from_address'] ?? ''), $identities, $addr)['address'],
     'identities'  => $identities,
     // Headers come back as "Name <a@b.c>", which the send path would reject.
     'to'          => header_address_list($email['to']),
@@ -6255,8 +6969,9 @@ function render_reply_form(bool $all): void
   if (!$email) {
     redirect('?page=inbox');
   }
-  $identities = send_as_identities($me);
-  render_compose(reply_form_data($email, $me, $all, $identities) + [
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
+  render_compose(reply_form_data($email, $addr, $all, $identities, $me) + [
     'identities' => $identities,
     'csrf' => csrf_page_token(),
   ]);
@@ -6270,6 +6985,7 @@ function handle_forward(): void
     redirect('?page=inbox');
   }
   $me = (string)current_user();
+  $addr = (string)current_email();
   $email = message_read_through(
     fn() => imap_for_session(true, $folder),
     $me,
@@ -6281,14 +6997,14 @@ function handle_forward(): void
   if (!$email) {
     redirect('?page=inbox');
   }
-  $sigPrefix = signature_prefix($me, $me);
+  $sigPrefix = signature_prefix($addr, $me, $addr);
   $quote = forward_quote($email);
   $subject = (stripos($email['subject'], 'Fwd:') === 0) ? $email['subject'] : 'Fwd: ' . $email['subject'];
   // Store forward source metadata server-side for the send step.
   $_SESSION['forward_src'] = ['uid' => $uid, 'folder' => $folder, 'parts' => array_column($email['attachments'], 'part_number')];
-  $identities = send_as_identities($me);
+  $identities = send_as_identities($me, $addr);
   render_compose([
-    'from'        => $me,
+    'from'        => $addr,
     'identities'  => $identities,
     'to'          => '',
     'subject'     => $subject,
@@ -6381,9 +7097,10 @@ function handle_save_draft(): void
     redirect('?page=compose');
   }
   $me       = (string)current_user();
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   $requested = is_string($_POST['from'] ?? null) ? $_POST['from'] : '';
-  $identity = identity_resolve($requested, $identities, $me);
+  $identity = identity_resolve($requested, $identities, $addr);
   $from = $identity['address'];
   $fromName = (string)$identity['name'];
   $to       = trim($_POST['to'] ?? '');
@@ -6455,9 +7172,10 @@ function handle_send(): void
     redirect('?page=inbox');
   }
 
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   $requested = is_string($_POST['from'] ?? null) ? $_POST['from'] : '';
-  $identity = identity_resolve($requested, $identities, $me);
+  $identity = identity_resolve($requested, $identities, $addr);
   $from = $identity['address'];
   $fromName = (string)$identity['name'];
 
@@ -6504,6 +7222,7 @@ function handle_send(): void
       'recipients'  => $recipients,
       'bcc'         => $bcc,
       'me'          => $me,
+      'email'       => $addr,
       'from'        => $from,
       'sent_folder' => null, // resolved on flush
       'expires'     => time() + $undoPeriod,
@@ -6516,7 +7235,7 @@ function handle_send(): void
 
   // Build + send via SMTP.
   $sc = smtp_config();
-  $smtp = smtp_connect($sc['server'], $sc['port'], $me, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
+  $smtp = smtp_connect($sc['server'], $sc['port'], $addr, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
   if (!$smtp) {
     flash_set('error', 'SMTP connection failed: ' . $smtpErr);
     redirect('?page=compose');
@@ -6664,9 +7383,11 @@ function handle_flush_undo(): void
   $entry = $_SESSION['undo_queue'][$token];
 
   $me = $entry['me'];
-  $from = (string)($entry['from'] ?? $me);
+  // $me is the account key for local data; SMTP authenticates as the address.
+  $addr = (string)($entry['email'] ?? current_email() ?? $me);
+  $from = (string)($entry['from'] ?? $addr);
   $sc = smtp_config();
-  $smtp = smtp_connect($sc['server'], $sc['port'], $me, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
+  $smtp = smtp_connect($sc['server'], $sc['port'], $addr, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
   if ($smtp) {
     $ok = smtp_send($smtp, $from, $entry['recipients'], $entry['raw'], $smtpErr);
     smtp_disconnect($smtp);
@@ -6759,8 +7480,11 @@ function handle_delete(): void
     respond_mutation(false, 'Could not open the folder.', $folder);
   }
   $me = current_user();
-  // Already in Trash means the user asked for the permanent one.
-  if (MailImap::isTrashFolder($folder)) {
+  // Already in Trash means the user asked for the permanent one. Exact match
+  // only: a folder merely containing "trash" (Work/Trash-2024) is ordinary
+  // mail and moves to Trash like anything else.
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (MailImap::isExactTrashFolder($folder, $folderMap)) {
     $count = $imap->deleteManyByUid($uids);
     if ($count > 0) {
       foreach ($uids as $uid) {
@@ -6903,13 +7627,14 @@ function handle_empty_folder(): void
     exit('Forbidden');
   }
   $folder = urldecode($_POST['folder'] ?? '');
-  if (folder_empty_check($folder) !== 'ok') {
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
+  if (folder_empty_check($folder, $folderMap) !== 'ok') {
     flash_set('error', 'That folder cannot be emptied.');
     redirect('?page=folder&folder=' . urlencode($folder ?: 'INBOX'));
   }
   $imap = imap_for_session();
   $ok = $imap->emptyFolder($folder);
-  $label = MailImap::isJunkFolder($folder) ? 'Spam' : 'Trash';
+  $label = MailImap::isExactJunkFolder($folder, $folderMap) ? 'Spam' : 'Trash';
   flash_set($ok ? 'success' : 'error', $ok ? $label . ' emptied.' : 'Could not empty ' . $label . '.');
   if ($ok) {
     db_delete_messages(current_user(), $folder);
@@ -7108,7 +7833,7 @@ function handle_sync(): void
   $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   $bodyKey = body_cache_key();
   $creds = [
-    'email' => $_SESSION['email'] ?? '',
+    'email' => current_email() ?? '',
     'pass'  => $_SESSION['pass'] ?? '',
     'cfg'   => imap_config(),
   ];
@@ -7214,12 +7939,13 @@ function handle_search(): void
     return $imapHolder;
   };
 
+  $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   $base = [
     'current_folder' => $folder,
     'title'          => "Search: \"$query\"",
     'is_sent'        => MailImap::isSentFolder($folder),
-    'is_trash'       => MailImap::isTrashFolder($folder),
-    'is_junk'        => MailImap::isJunkFolder($folder),
+    'is_trash'       => MailImap::isExactTrashFolder($folder, $folderMap),
+    'is_junk'        => MailImap::isExactJunkFolder($folder, $folderMap),
     'is_drafts'      => MailImap::isDraftsFolder($folder),
     'search_query'   => $query,
     'last_sync_ts'   => (int)(db_get_folder_state($me, $folder)['last_sync_ts'] ?? 0),
@@ -7286,7 +8012,7 @@ function handle_settings(): void
     $displayName = trim($_POST['display_name'] ?? '');
     db_set_setting($me, 'emails_per_page', (string)$perPage);
     db_set_setting($me, 'display_name', $displayName);
-    $sendAs = send_as_parse(is_string($_POST['send_as'] ?? null) ? $_POST['send_as'] : '', $me);
+    $sendAs = send_as_parse(is_string($_POST['send_as'] ?? null) ? $_POST['send_as'] : '', (string)current_email());
     db_set_setting($me, 'send_as', send_as_format($sendAs));
     db_set_setting($me, 'send_as_signatures', (string)json_encode(
       send_as_signatures_clean($sendAs, $_POST['send_as_signature_for'] ?? null, $_POST['send_as_signatures'] ?? null),
@@ -7335,13 +8061,13 @@ function handle_settings(): void
     + db_cached_storage($me);
   render_settings([
     'emails_per_page' => (int)user_setting('emails_per_page', DEFAULT_EMAILS_PER_PAGE),
-    'display_name'    => (string)user_setting('display_name', strstr($me, '@', true) ?: $me),
+    'display_name'    => (string)user_setting('display_name', strstr((string)current_email(), '@', true) ?: (string)current_email()),
     'send_as'         => (string)user_setting('send_as', ''),
     'send_as_signatures' => array_map(
-      fn(array $alias) => $alias + ['signature' => signature_prefix($alias['address'], $me)],
-      send_as_parse((string)user_setting('send_as', ''), $me)
+      fn(array $alias) => $alias + ['signature' => signature_prefix($alias['address'], $me, current_email())],
+      send_as_parse((string)user_setting('send_as', ''), (string)current_email())
     ),
-    'account_email'   => $me,
+    'account_email'   => current_email(),
     'show_remote_images' => user_setting('show_remote_images', DEFAULT_SHOW_REMOTE_IMAGES) === '1',
     'image_whitelist' => (string)user_setting('image_whitelist', ''),
     'signature'       => (string)user_setting('signature', ''),
@@ -7484,7 +8210,8 @@ function render_page(string $title, string $content, bool $authenticated): void
   // Folder-map onboarding: once per account, until the user confirms a map.
   // The saveOnboarding route itself is AJAX and never renders a page.
   $onboardingPending = $authed ? onboarding_pending($user, $_GET['page'] ?? '') : false;
-  $displayName = $authed ? (string)user_setting('display_name', strstr($user, '@', true) ?: $user) : '';
+  $addr = (string)current_email();
+  $displayName = $authed ? (string)user_setting('display_name', strstr($addr, '@', true) ?: $addr) : '';
   // The keyboard layer's folder map. Lives on <body>, not the sidebar, because the
   // reader page renders no sidebar at all and g X still has to work there. The
   // listing pages duplicate it into data-kb-map too; the reader has nowhere else.
@@ -7529,9 +8256,9 @@ function render_page(string $title, string $content, bool $authenticated): void
       . '<div class="account">'
       . '<button type="button" class="account-toggle" data-account-menu aria-haspopup="true" '
       . 'aria-expanded="false" aria-label="Account menu">'
-      . '<span class="avatar">' . h(avatar_initial($user)) . '</span></button>'
+      . '<span class="avatar">' . h(avatar_initial($addr)) . '</span></button>'
       . '<div class="account-menu" role="menu">'
-      . '<div class="account-header"><strong>' . h($displayName) . '</strong><br>' . h($user) . '</div>'
+      . '<div class="account-header"><strong>' . h($displayName) . '</strong><br>' . h($addr) . '</div>'
       . '<a role="menuitem" href="?page=settings">' . icon('settings') . ' Settings</a>'
       . '<button type="button" role="menuitem" data-theme-toggle><span class="icon-moon">' . icon('moon') . '</span>'
       . '<span class="icon-sun">' . icon('sun') . '</span> <span class="label">Theme</span></button>'
@@ -7692,14 +8419,14 @@ function render_read(array $email, int $uid, string $folder, string $me = '', ar
     $pn = read_prev_next($me, $folder, $uid);
     $opts['prev_uid'] = $pn['prev'];
     $opts['next_uid'] = $pn['next'];
-    $opts += ['own_addresses' => own_identity_addresses(send_as_identities($me))];
+    $opts += ['own_addresses' => own_identity_addresses(send_as_identities($me, current_email()))];
   }
   // Straight from the folder-list cache, so the Move picker costs no round trip.
   render_page($email['subject'], view_read(
     $email,
     $uid,
     $folder,
-    $me,
+    current_email() ?: $me,
     cached_folder_list($me ?: current_user()),
     $opts
   ), true);
@@ -7712,7 +8439,7 @@ function render_compose(array $d): void
   // The From select swaps signatures in the editor, so the view needs them all.
   $me = (string)current_user();
   foreach ($d['identities'] ?? [] as $i => $identity) {
-    $d['identities'][$i]['signature'] = signature_prefix((string)$identity['address'], $me);
+    $d['identities'][$i]['signature'] = signature_prefix((string)$identity['address'], $me, current_email());
   }
   $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   render_page('Compose', view_sidebar(cached_folder_list(current_user()), '', $folderMap, db_get_folder_counts(current_user())) . '<section class="mailbox">' . view_compose($d) . '</section></div>', true);
@@ -11860,7 +12587,7 @@ function move_target_options(array $folders, string $from): string
 // with no undo. No list, or no Trash in it, proves nothing, so it answers yes.
 function delete_is_permanent(string $folder, array $folders = [], ?array $folderMap = null): bool
 {
-  return MailImap::isTrashFolder($folder) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
+  return MailImap::isExactTrashFolder($folder, $folderMap) || MailImap::findTrashFolderIn($folders, $folderMap) === null;
 }
 
 // The wording for a delete confirm. It says "permanently" exactly when
@@ -12318,7 +13045,7 @@ function forward_quote(array $email): string
     . "\nDate: " . ($email['date'] ?? '') . "\n\n" . quote_source_text($email));
 }
 
-function reply_form_data(array $email, string $me, bool $all, array $identities = []): array
+function reply_form_data(array $email, string $me, bool $all, array $identities = [], ?string $account = null): array
 {
   // The sender's text is escaped line by line, and its own `>` markers are kept
   // as real markers, so an earlier quote nests one level deeper.
@@ -12336,7 +13063,7 @@ function reply_form_data(array $email, string $me, bool $all, array $identities 
   $quote = "\n\n" . md_escape('On ' . ($email['date'] ?? '') . ', ' . ($email['from'] ?? '') . ' wrote:')
     . "\n" . implode("\n", $quoted);
   $from = identity_for_message($email, $identities, $me);
-  $sigPrefix = signature_prefix($from, $me);
+  $sigPrefix = signature_prefix($from, $account ?? $me, $me);
   $subject = (string)($email['subject'] ?? '');
   $subject = (stripos($subject, 'Re:') === 0) ? $subject : 'Re: ' . $subject;
 
@@ -12541,12 +13268,16 @@ function folder_move_check(string $from, string $to, array $folders): string
  * the only thing standing between a stray folder name and total data loss. Only
  * the two mailboxes whose contents are already discarded may be emptied.
  */
-function folder_empty_check(string $folder): string
+function folder_empty_check(string $folder, ?array $folderMap = null): string
 {
-  if (trim($folder) === '') {
+  if (trim($folder) === '' || !imap_folder_name_is_safe($folder)) {
     return 'refused';
   }
-  return (MailImap::isTrashFolder($folder) || MailImap::isJunkFolder($folder)) ? 'ok' : 'refused';
+  // Exact resolved Trash/Junk only: the substring classifiers would also
+  // pass Work/Trash-2024 and NotSpam, and this gate guards a whole-mailbox
+  // wipe. The user's folder map, when set, names the real Trash/Spam.
+  return (MailImap::isExactTrashFolder($folder, $folderMap)
+    || MailImap::isExactJunkFolder($folder, $folderMap)) ? 'ok' : 'refused';
 }
 
 // Gate for creating a folder: 'ok' or 'invalid'. Pure. A name that collides with
@@ -12691,7 +13422,7 @@ function view_message_actions(array $email, int $uid, string $folder, string $me
     . icon('arrow-back') . ' <span class="btn-label">Back</span></a>'
     : '';
   // Spam has nowhere to go from Spam, so the button is not rendered there.
-  $spamButton = MailImap::isJunkFolder($folder) ? ''
+  $spamButton = MailImap::isExactJunkFolder($folder) ? ''
     : '<form method="POST" action="?page=spam" style="display:inline" '
     . 'onsubmit="rowAction(' . $uid . ', \'' . $enc . '\', \'?page=spam\', \'remove\', null, \'?page=inbox\'); return false;">'
     . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
@@ -12890,9 +13621,9 @@ function render_thread(array $messages, string $folder, string $me, int $omitted
     $messages,
     $folder,
     $subject,
-    $me,
+    current_email() ?: $me,
     cached_folder_list($me ?: current_user()),
-    ['omitted' => $omitted, 'own_addresses' => own_identity_addresses(send_as_identities($me))]
+    ['omitted' => $omitted, 'own_addresses' => own_identity_addresses(send_as_identities($me, current_email()))]
   ), true);
 }
 

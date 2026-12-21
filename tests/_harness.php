@@ -19,6 +19,14 @@
  * variables, so requiring it from inside a function would change their scope.
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 // Included with require_once, which is what keeps this idempotent: a
 // defined()-guard would not, because PHP early-binds unconditional top-level
 // function declarations at compile time, before any guard could run.
