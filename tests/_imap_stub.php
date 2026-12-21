@@ -18,6 +18,14 @@
  * Safety: binds to 127.0.0.1 only, and never touches the network or the app DB.
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 $port     = (int)($argv[1] ?? 14300);
 $logFile  = $argv[2] ?? '/tmp/emmmail_stub.log';
 $scenFile = $argv[3] ?? '/tmp/emmmail_stub_scenario.json';
