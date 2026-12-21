@@ -2042,6 +2042,50 @@ function db_get_all_settings($email)
   return $out;
 }
 
+// Move rows written before account binding (keyed by the bare email) onto
+// the bound account key. Only when the server config stored with those rows
+// names this very host and port, and only before the bound identity has
+// settings of its own, so a claim can never merge over live data. The
+// caller additionally gates on a locked or preset server: a custom host is
+// chosen by whoever is signing in, and an attacker who once signed in
+// against their own server overwrote the stored config with it, so a
+// stored-config match alone would hand them the legacy rows.
+function db_claim_legacy_account(string $email, string $accountKey, string $host, int $port): bool
+{
+  if ($email === '' || $accountKey === '' || $email === $accountKey) {
+    return false;
+  }
+  $storedHost = strtolower(trim((string)db_get_setting($email, 'imap_server', '')));
+  $storedPort = (int)db_get_setting($email, 'imap_port', 0);
+  if ($storedHost === '' || $storedHost !== strtolower(trim($host)) || $storedPort !== $port) {
+    return false;
+  }
+  if (db_get_all_settings($accountKey) !== []) {
+    return false;
+  }
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $pdo->beginTransaction();
+    foreach (
+      ['settings', 'contacts', 'search_cache', 'messages', 'folder_state',
+       'folder_list_cache', 'folder_counts'] as $table
+    ) {
+      $stmt = $pdo->prepare("UPDATE $table SET user_email = ? WHERE user_email = ?");
+      $stmt->execute([$accountKey, $email]);
+    }
+    // Bodies were sealed under the old bare-email key, so moving them would
+    // only orphan undecryptable ciphertext; drop the legacy cache instead.
+    $stmt = $pdo->prepare('DELETE FROM message_bodies WHERE user_email = ?');
+    $stmt->execute([$email]);
+    $pdo->commit();
+    return true;
+  } catch (Throwable $e) {
+    if ($pdo->inTransaction()) $pdo->rollBack();
+    return false;
+  }
+}
+
 // --- Contacts CRUD ---
 function db_upsert_contact($email, $name, $addr, $sentTo)
 {
@@ -5708,9 +5752,41 @@ function require_login(): void
   }
 }
 
-function current_user(): ?string
+// The local identity: every table is keyed by this, never by the bare
+// email. The address alone proves nothing -- anyone can run an IMAP server
+// that accepts any password for a victim's address -- so the identity is
+// bound to the server that authenticated it: normalized email, IMAP host
+// and port. The same address on another server is another, empty account.
+function account_key(string $email, string $host, int $port): string
+{
+  return strtolower(trim($email)) . '|' . strtolower(trim($host)) . '|' . $port;
+}
+
+// The real address, as posted at login: for display, the From identity and
+// the IMAP/SMTP username. Never a database key.
+function current_email(): ?string
 {
   return $_SESSION['email'] ?? null;
+}
+
+// The bound account key for this session, set at login. A session from
+// before binding still carries its mail config, so the key is derived from
+// that; only a session with no server bound at all (the tests) falls back
+// to the bare email.
+function current_user(): ?string
+{
+  if (!empty($_SESSION['account_key'])) {
+    return $_SESSION['account_key'];
+  }
+  $email = current_email();
+  if (!$email) {
+    return null;
+  }
+  $ic = imap_config();
+  if (!empty($ic['server'])) {
+    return account_key($email, (string)$ic['server'], (int)$ic['port']);
+  }
+  return $email;
 }
 
 // Build an IMAP connection for the logged-in user (or fail to login).
@@ -5722,7 +5798,8 @@ function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?Ma
   if (empty($_SESSION['email']) || empty($_SESSION['pass'])) {
     return null;
   }
-  $email = $_SESSION['email'];
+  // The IMAP username is the real address; local data hangs off current_user().
+  $email = (string)current_email();
   $pass  = session_decrypt($_SESSION['pass']);
   $ic    = imap_config();
   $mailbox = imap_folder_name_is_safe($folder) ? $folder : '';
@@ -5735,7 +5812,7 @@ function imap_for_session(bool $redirectOnFail = true, string $folder = ''): ?Ma
     redirect('?page=logout');
   }
   // Apply user-defined folder role mapping when available.
-  $folderMap = json_decode((string)db_get_setting($email, 'protected_folders', '{}'), true);
+  $folderMap = json_decode((string)db_get_setting(current_user(), 'protected_folders', '{}'), true);
   if (is_array($folderMap) && $folderMap !== []) {
     $imap->setFolderMap($folderMap);
   }
@@ -5810,9 +5887,12 @@ function folder_map_clean(array $decoded): array
 // identity has none. An alias never borrows the account signature. The
 // quote/forward builder supplies the single blank line under it, so this must
 // not add one too — that is what left a gap between the signature and the quote.
-function signature_prefix(string $address, string $me): string
+// $me is the account key the settings are stored under; $email is the real
+// account address $address is compared against. They are one and the same
+// only in a session with no server bound, hence the fallback.
+function signature_prefix(string $address, string $me, ?string $email = null): string
 {
-  if (strcasecmp($address, $me) === 0) {
+  if (strcasecmp($address, $email ?? $me) === 0) {
     return trim((string)db_get_setting($me, 'signature', ''));
   }
   $map = json_decode((string)db_get_setting($me, 'send_as_signatures', '{}'), true);
@@ -5919,13 +5999,16 @@ function send_as_signatures_clean(array $aliases, $for, $text): array
 
 /**
  * Every identity this account can send as, primary first. Reads the DB directly:
- * the $me argument must be honoured, not replaced by the session user.
+ * the $me argument (the account key) must be honoured, not replaced by the
+ * session user. $email is the real account address the primary identity
+ * names; it defaults to $me for a session with no server bound.
  */
-function send_as_identities(string $me): array
+function send_as_identities(string $me, ?string $email = null): array
 {
-  $display = (string)db_get_setting($me, 'display_name', strstr($me, '@', true) ?: $me);
-  $out = [['address' => $me, 'name' => $display]];
-  foreach (send_as_parse((string)db_get_setting($me, 'send_as', ''), $me) as $alias) {
+  $email = $email ?? $me;
+  $display = (string)db_get_setting($me, 'display_name', strstr($email, '@', true) ?: $email);
+  $out = [['address' => $email, 'name' => $display]];
+  foreach (send_as_parse((string)db_get_setting($me, 'send_as', ''), $email) as $alias) {
     $out[] = $alias;
   }
   return $out;
@@ -6070,12 +6153,26 @@ function handle_login(): void
       $_SESSION['logged_in'] = true;
       $_SESSION['email']     = $email;
       $_SESSION['pass']      = session_encrypt($password);
-      // The body cache key: derived from the password, kept like it. Null when
-      // libsodium is missing, which means no body cache at all.
-      $bodyKey = body_key_derive($password, $email);
+      // Bind the local identity to the server that just authenticated this
+      // address (see account_key()). Everything local hangs off this key.
+      $accountKey = account_key($email, (string)$cfg['imap']['server'], (int)$cfg['imap']['port']);
+      $_SESSION['account_key'] = $accountKey;
+      // Rows from before binding are claimed only on a locked or preset
+      // server, never a custom host the signer chose (see
+      // db_claim_legacy_account()). Anything else stays orphaned.
+      $preset = is_string($_POST['preset'] ?? null) ? strtolower(trim($_POST['preset'])) : '';
+      $trustedServer = server_lock()['locked'] || isset(server_presets()[$preset]);
+      if ($trustedServer) {
+        db_claim_legacy_account($email, $accountKey, (string)$cfg['imap']['server'], (int)$cfg['imap']['port']);
+      }
+      // The body cache key: derived from the password, kept like it, and
+      // salted with the bound identity so a foreign server derives another.
+      // Null when libsodium is missing, which means no body cache at all.
+      $bodyKey = body_key_derive($password, $accountKey);
       $_SESSION['body_key']  = $bodyKey === null ? '' : session_encrypt($bodyKey);
       $_SESSION['mail_config'] = $cfg;
-      // Persist the config so the next login can prefill it.
+      // Persist the config under the bound identity, so one identity can
+      // never overwrite (or prefill from) another's server settings.
       foreach (
         [
           'imap_server' => $cfg['imap']['server'],
@@ -6086,10 +6183,10 @@ function handle_login(): void
           'smtp_enc' => $cfg['smtp']['enc']
         ] as $k => $v
       ) {
-        db_set_setting($email, $k, $v);
+        db_set_setting($accountKey, $k, $v);
       }
       db_record_login_attempt($ip, true);
-      db_prune_cache($email);
+      db_prune_cache($accountKey);
       db_cleanup_login_attempts();
       flash_set('success', 'Logged in successfully.');
       redirect('?page=inbox');
@@ -6288,7 +6385,7 @@ function handle_read(): void
     $moveOptions = move_target_options(cached_folder_list((string)$me), $folder);
     json_out([
       'ok'   => true,
-      'html' => view_message_actions($email, $uid, $folder, (string)$me, $moveOptions, false, own_identity_addresses(send_as_identities((string)$me)))
+      'html' => view_message_actions($email, $uid, $folder, (string)current_email(), $moveOptions, false, own_identity_addresses(send_as_identities((string)$me, current_email())))
         . view_message_body($email, $uid, $folder, $opts + ['no_title' => true]),
     ]);
   }
@@ -6411,10 +6508,11 @@ function handle_compose(): void
     return;
   }
   $me = (string)current_user();
-  $identities = send_as_identities($me);
-  $sigPrefix = signature_prefix($me, $me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
+  $sigPrefix = signature_prefix($addr, $me, $addr);
   render_compose([
-    'from'        => $me,
+    'from'        => $addr,
     'identities'  => $identities,
     'to'          => '',
     'subject'     => '',
@@ -6453,9 +6551,10 @@ function handle_edit_draft(int $uid): void
     unset($_SESSION['forward_src']);
   }
   $me = (string)current_user();
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   render_compose([
-    'from'        => identity_resolve((string)($email['from_address'] ?? ''), $identities, $me)['address'],
+    'from'        => identity_resolve((string)($email['from_address'] ?? ''), $identities, $addr)['address'],
     'identities'  => $identities,
     // Headers come back as "Name <a@b.c>", which the send path would reject.
     'to'          => header_address_list($email['to']),
@@ -6505,8 +6604,9 @@ function render_reply_form(bool $all): void
   if (!$email) {
     redirect('?page=inbox');
   }
-  $identities = send_as_identities($me);
-  render_compose(reply_form_data($email, $me, $all, $identities) + [
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
+  render_compose(reply_form_data($email, $addr, $all, $identities, $me) + [
     'identities' => $identities,
     'csrf' => csrf_page_token(),
   ]);
@@ -6520,6 +6620,7 @@ function handle_forward(): void
     redirect('?page=inbox');
   }
   $me = (string)current_user();
+  $addr = (string)current_email();
   $email = message_read_through(
     fn() => imap_for_session(true, $folder),
     $me,
@@ -6531,14 +6632,14 @@ function handle_forward(): void
   if (!$email) {
     redirect('?page=inbox');
   }
-  $sigPrefix = signature_prefix($me, $me);
+  $sigPrefix = signature_prefix($addr, $me, $addr);
   $quote = forward_quote($email);
   $subject = (stripos($email['subject'], 'Fwd:') === 0) ? $email['subject'] : 'Fwd: ' . $email['subject'];
   // Store forward source metadata server-side for the send step.
   $_SESSION['forward_src'] = ['uid' => $uid, 'folder' => $folder, 'parts' => array_column($email['attachments'], 'part_number')];
-  $identities = send_as_identities($me);
+  $identities = send_as_identities($me, $addr);
   render_compose([
-    'from'        => $me,
+    'from'        => $addr,
     'identities'  => $identities,
     'to'          => '',
     'subject'     => $subject,
@@ -6631,9 +6732,10 @@ function handle_save_draft(): void
     redirect('?page=compose');
   }
   $me       = (string)current_user();
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   $requested = is_string($_POST['from'] ?? null) ? $_POST['from'] : '';
-  $identity = identity_resolve($requested, $identities, $me);
+  $identity = identity_resolve($requested, $identities, $addr);
   $from = $identity['address'];
   $fromName = (string)$identity['name'];
   $to       = trim($_POST['to'] ?? '');
@@ -6705,9 +6807,10 @@ function handle_send(): void
     redirect('?page=inbox');
   }
 
-  $identities = send_as_identities($me);
+  $addr = (string)current_email();
+  $identities = send_as_identities($me, $addr);
   $requested = is_string($_POST['from'] ?? null) ? $_POST['from'] : '';
-  $identity = identity_resolve($requested, $identities, $me);
+  $identity = identity_resolve($requested, $identities, $addr);
   $from = $identity['address'];
   $fromName = (string)$identity['name'];
 
@@ -6754,6 +6857,7 @@ function handle_send(): void
       'recipients'  => $recipients,
       'bcc'         => $bcc,
       'me'          => $me,
+      'email'       => $addr,
       'from'        => $from,
       'sent_folder' => null, // resolved on flush
       'expires'     => time() + $undoPeriod,
@@ -6766,7 +6870,7 @@ function handle_send(): void
 
   // Build + send via SMTP.
   $sc = smtp_config();
-  $smtp = smtp_connect($sc['server'], $sc['port'], $me, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
+  $smtp = smtp_connect($sc['server'], $sc['port'], $addr, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
   if (!$smtp) {
     flash_set('error', 'SMTP connection failed: ' . $smtpErr);
     redirect('?page=compose');
@@ -6914,9 +7018,11 @@ function handle_flush_undo(): void
   $entry = $_SESSION['undo_queue'][$token];
 
   $me = $entry['me'];
-  $from = (string)($entry['from'] ?? $me);
+  // $me is the account key for local data; SMTP authenticates as the address.
+  $addr = (string)($entry['email'] ?? current_email() ?? $me);
+  $from = (string)($entry['from'] ?? $addr);
   $sc = smtp_config();
-  $smtp = smtp_connect($sc['server'], $sc['port'], $me, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
+  $smtp = smtp_connect($sc['server'], $sc['port'], $addr, session_decrypt($_SESSION['pass']), $smtpErr, $sc['enc']);
   if ($smtp) {
     $ok = smtp_send($smtp, $from, $entry['recipients'], $entry['raw'], $smtpErr);
     smtp_disconnect($smtp);
@@ -7362,7 +7468,7 @@ function handle_sync(): void
   $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   $bodyKey = body_cache_key();
   $creds = [
-    'email' => $_SESSION['email'] ?? '',
+    'email' => current_email() ?? '',
     'pass'  => $_SESSION['pass'] ?? '',
     'cfg'   => imap_config(),
   ];
@@ -7541,7 +7647,7 @@ function handle_settings(): void
     $displayName = trim($_POST['display_name'] ?? '');
     db_set_setting($me, 'emails_per_page', (string)$perPage);
     db_set_setting($me, 'display_name', $displayName);
-    $sendAs = send_as_parse(is_string($_POST['send_as'] ?? null) ? $_POST['send_as'] : '', $me);
+    $sendAs = send_as_parse(is_string($_POST['send_as'] ?? null) ? $_POST['send_as'] : '', (string)current_email());
     db_set_setting($me, 'send_as', send_as_format($sendAs));
     db_set_setting($me, 'send_as_signatures', (string)json_encode(
       send_as_signatures_clean($sendAs, $_POST['send_as_signature_for'] ?? null, $_POST['send_as_signatures'] ?? null),
@@ -7590,13 +7696,13 @@ function handle_settings(): void
     + db_cached_storage($me);
   render_settings([
     'emails_per_page' => (int)user_setting('emails_per_page', DEFAULT_EMAILS_PER_PAGE),
-    'display_name'    => (string)user_setting('display_name', strstr($me, '@', true) ?: $me),
+    'display_name'    => (string)user_setting('display_name', strstr((string)current_email(), '@', true) ?: (string)current_email()),
     'send_as'         => (string)user_setting('send_as', ''),
     'send_as_signatures' => array_map(
-      fn(array $alias) => $alias + ['signature' => signature_prefix($alias['address'], $me)],
-      send_as_parse((string)user_setting('send_as', ''), $me)
+      fn(array $alias) => $alias + ['signature' => signature_prefix($alias['address'], $me, current_email())],
+      send_as_parse((string)user_setting('send_as', ''), (string)current_email())
     ),
-    'account_email'   => $me,
+    'account_email'   => current_email(),
     'show_remote_images' => user_setting('show_remote_images', DEFAULT_SHOW_REMOTE_IMAGES) === '1',
     'image_whitelist' => (string)user_setting('image_whitelist', ''),
     'signature'       => (string)user_setting('signature', ''),
@@ -7739,7 +7845,8 @@ function render_page(string $title, string $content, bool $authenticated): void
   // Folder-map onboarding: once per account, until the user confirms a map.
   // The saveOnboarding route itself is AJAX and never renders a page.
   $onboardingPending = $authed ? onboarding_pending($user, $_GET['page'] ?? '') : false;
-  $displayName = $authed ? (string)user_setting('display_name', strstr($user, '@', true) ?: $user) : '';
+  $addr = (string)current_email();
+  $displayName = $authed ? (string)user_setting('display_name', strstr($addr, '@', true) ?: $addr) : '';
   // The keyboard layer's folder map. Lives on <body>, not the sidebar, because the
   // reader page renders no sidebar at all and g X still has to work there. The
   // listing pages duplicate it into data-kb-map too; the reader has nowhere else.
@@ -7784,9 +7891,9 @@ function render_page(string $title, string $content, bool $authenticated): void
       . '<div class="account">'
       . '<button type="button" class="account-toggle" data-account-menu aria-haspopup="true" '
       . 'aria-expanded="false" aria-label="Account menu">'
-      . '<span class="avatar">' . h(avatar_initial($user)) . '</span></button>'
+      . '<span class="avatar">' . h(avatar_initial($addr)) . '</span></button>'
       . '<div class="account-menu" role="menu">'
-      . '<div class="account-header"><strong>' . h($displayName) . '</strong><br>' . h($user) . '</div>'
+      . '<div class="account-header"><strong>' . h($displayName) . '</strong><br>' . h($addr) . '</div>'
       . '<a role="menuitem" href="?page=settings">' . icon('settings') . ' Settings</a>'
       . '<button type="button" role="menuitem" data-theme-toggle><span class="icon-moon">' . icon('moon') . '</span>'
       . '<span class="icon-sun">' . icon('sun') . '</span> <span class="label">Theme</span></button>'
@@ -7947,14 +8054,14 @@ function render_read(array $email, int $uid, string $folder, string $me = '', ar
     $pn = read_prev_next($me, $folder, $uid);
     $opts['prev_uid'] = $pn['prev'];
     $opts['next_uid'] = $pn['next'];
-    $opts += ['own_addresses' => own_identity_addresses(send_as_identities($me))];
+    $opts += ['own_addresses' => own_identity_addresses(send_as_identities($me, current_email()))];
   }
   // Straight from the folder-list cache, so the Move picker costs no round trip.
   render_page($email['subject'], view_read(
     $email,
     $uid,
     $folder,
-    $me,
+    current_email() ?: $me,
     cached_folder_list($me ?: current_user()),
     $opts
   ), true);
@@ -7967,7 +8074,7 @@ function render_compose(array $d): void
   // The From select swaps signatures in the editor, so the view needs them all.
   $me = (string)current_user();
   foreach ($d['identities'] ?? [] as $i => $identity) {
-    $d['identities'][$i]['signature'] = signature_prefix((string)$identity['address'], $me);
+    $d['identities'][$i]['signature'] = signature_prefix((string)$identity['address'], $me, current_email());
   }
   $folderMap = json_decode((string)user_setting('protected_folders', '{}'), true) ?: null;
   render_page('Compose', view_sidebar(cached_folder_list(current_user()), '', $folderMap, db_get_folder_counts(current_user())) . '<section class="mailbox">' . view_compose($d) . '</section></div>', true);
@@ -12570,7 +12677,7 @@ function forward_quote(array $email): string
     . "\nDate: " . ($email['date'] ?? '') . "\n\n" . quote_source_text($email));
 }
 
-function reply_form_data(array $email, string $me, bool $all, array $identities = []): array
+function reply_form_data(array $email, string $me, bool $all, array $identities = [], ?string $account = null): array
 {
   // The sender's text is escaped line by line, and its own `>` markers are kept
   // as real markers, so an earlier quote nests one level deeper.
@@ -12588,7 +12695,7 @@ function reply_form_data(array $email, string $me, bool $all, array $identities 
   $quote = "\n\n" . md_escape('On ' . ($email['date'] ?? '') . ', ' . ($email['from'] ?? '') . ' wrote:')
     . "\n" . implode("\n", $quoted);
   $from = identity_for_message($email, $identities, $me);
-  $sigPrefix = signature_prefix($from, $me);
+  $sigPrefix = signature_prefix($from, $account ?? $me, $me);
   $subject = (string)($email['subject'] ?? '');
   $subject = (stripos($subject, 'Re:') === 0) ? $subject : 'Re: ' . $subject;
 
@@ -13146,9 +13253,9 @@ function render_thread(array $messages, string $folder, string $me, int $omitted
     $messages,
     $folder,
     $subject,
-    $me,
+    current_email() ?: $me,
     cached_folder_list($me ?: current_user()),
-    ['omitted' => $omitted, 'own_addresses' => own_identity_addresses(send_as_identities($me))]
+    ['omitted' => $omitted, 'own_addresses' => own_identity_addresses(send_as_identities($me, current_email()))]
   ), true);
 }
 

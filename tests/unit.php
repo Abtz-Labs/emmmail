@@ -2855,9 +2855,9 @@ assert_not_contains("Best regards,\n\n\n", $sigFwdBody, 'and no double blank lin
 // The reply, the forward and the blank compose are the paths that lost it in a
 // merge. Each one names the identity it signs for.
 $mergeSrc = file_get_contents(__DIR__ . '/../index.php');
-assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $me);'),
+assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $account ?? $me, $me);'),
     'the reply signs for the identity it is sent from');
-assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($me, $me);'),
+assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($addr, $me, $addr);'),
     'the forward and the blank compose sign for the account');
 assert_eq(2, substr_count($mergeSrc, "'body'        => \$sigPrefix . \$quote,"),
     'the reply and the forward put it above the quote');
@@ -6283,7 +6283,7 @@ group('render_compose() adds each identity signature for the view');
 $psRcSrc = file_get_contents(__DIR__ . '/../index.php');
 $psRcAt = strpos($psRcSrc, 'function render_compose(');
 $psRcBody = $psRcAt === false ? '' : substr($psRcSrc, $psRcAt, strpos($psRcSrc, "\nfunction ", $psRcAt + 10) - $psRcAt);
-assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me);", $psRcBody,
+assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me, current_email());", $psRcBody,
     'render_compose gives every identity its own signature');
 
 group('view_settings() renders a signature box for each alias');
@@ -6331,7 +6331,7 @@ assert_contains("db_set_setting(\$me, 'send_as_signatures'", $psHsBody, 'and sto
 assert_contains('JSON_INVALID_UTF8_SUBSTITUTE', $psHsBody, 'one bad byte cannot wipe the whole map');
 // Without the boxes on the page, the next save would post no signatures and
 // wipe the map.
-assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me)],", $psHsBody,
+assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me, current_email())],", $psHsBody,
     'the settings page renders a box for each saved alias');
 
 group('send-as wiring (source guards)');
@@ -6339,16 +6339,16 @@ group('send-as wiring (source guards)');
 $saSrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains('send_as_parse(is_string($_POST[\'send_as\']', $saSrc, 'handle_settings parses the posted list');
 assert_contains("db_set_setting(\$me, 'send_as'", $saSrc, 'handle_settings stores the normalized list');
-assert_contains('identity_resolve($requested, $identities, $me)', $saSrc, 'the send path resolves the posted from');
+assert_contains('identity_resolve($requested, $identities, $addr)', $saSrc, 'the send path resolves the posted from');
 assert_eq(2, substr_count($saSrc, "is_string(\$_POST['from'] ?? null)"),
     'only the send and draft paths read the posted from, each behind a string check');
-assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $me)'),
+assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $addr)'),
     'and both pass it through identity_resolve');
 assert_contains('smtp_build_raw_message($from,', $saSrc, 'the From header is built from the resolved address');
 assert_contains('smtp_send($smtp, $from,', $saSrc, 'the envelope uses the resolved address');
 assert_true((bool)preg_match('/[\'"]from[\'"]\s*=>\s*\$from/', $saSrc),
     'the undo queue keeps the resolved address');
-assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$me)", $saSrc,
+assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$addr)", $saSrc,
     'a draft restores its own From');
 assert_contains("'own_addresses' => own_identity_addresses", $saSrc,
     'the reader fills the own-address list for reply-all');
@@ -6481,6 +6481,110 @@ group('compose From select styling');
 assert_contains('.compose-row select', css_inline(), 'the From select has a composer rule');
 assert_contains('.compose-row select:focus,', css_inline(), 'a :focus fallback covers older browsers');
 assert_contains('.compose-row select:focus-visible', css_inline(), 'and a visible keyboard focus ring');
+
+group('account identity binding: local data is keyed by email + IMAP host + port');
+
+// The account key is what every local table is keyed by (current_user());
+// the bare address survives only as current_email() for display, From and
+// the IMAP/SMTP username. A server that accepts any password for the
+// victim's address therefore lands on a different, empty identity.
+$akVictim = account_key('Victim@Example.com ', 'IMAP.Migadu.com', 993);
+assert_eq(account_key('victim@example.com', 'imap.migadu.com', 993), $akVictim,
+    'email and host are trimmed and lowercased');
+assert_true($akVictim !== account_key('victim@example.com', 'evil.example.com', 993),
+    'same email on a different IMAP host is a different account');
+assert_true($akVictim !== account_key('victim@example.com', 'imap.migadu.com', 143),
+    'same email and host on a different port is a different account');
+assert_true($akVictim !== 'victim@example.com', 'the key is never the bare email');
+
+$akAttacker = account_key('victim@example.com', 'evil.example.com', 993);
+db_set_setting($akVictim, 'display_name', 'Victim');
+db_upsert_contact($akVictim, 'Friend', 'friend@example.com', false);
+assert_eq(null, db_get_setting($akAttacker, 'display_name'),
+    'a foreign server sees none of the victim settings');
+assert_eq([], db_search_contacts($akAttacker, 'friend'),
+    'a foreign server sees none of the victim contacts');
+assert_eq(1, count(db_search_contacts($akVictim, 'friend')),
+    'the bound identity still sees its own contacts');
+
+// Session derivation: the key set at login wins, then the session mail
+// config, then the bare email (a session with no server bound, as the
+// older tests set up).
+$akPrevSession = [$_SESSION['email'] ?? null, $_SESSION['mail_config'] ?? null, $_SESSION['account_key'] ?? null];
+$_SESSION['email'] = 'Victim@Example.com';
+unset($_SESSION['account_key']);
+$_SESSION['mail_config'] = ['imap' => ['server' => 'IMAP.Migadu.com', 'port' => 993, 'enc' => 'ssl']];
+assert_eq($akVictim, current_user(), 'the session mail config derives the bound key');
+assert_eq('Victim@Example.com', current_email(), 'the real address is kept as posted');
+$_SESSION['account_key'] = $akAttacker;
+assert_eq($akAttacker, current_user(), 'the key bound at login wins over derivation');
+unset($_SESSION['account_key'], $_SESSION['mail_config']);
+assert_eq('Victim@Example.com', current_user(), 'no server bound: bare-email fallback');
+[$_SESSION['email'], $_SESSION['mail_config'], $_SESSION['account_key']] = $akPrevSession;
+foreach (['email', 'mail_config', 'account_key'] as $akK) {
+    if ($_SESSION[$akK] === null) unset($_SESSION[$akK]);
+}
+
+// Identities and signatures read by account key but name the real address.
+db_set_setting($akVictim, 'send_as', 'Sales <sales@example.com>');
+db_set_setting($akVictim, 'signature', 'Victim sig');
+$akIds = send_as_identities($akVictim, 'victim@example.com');
+assert_eq('victim@example.com', $akIds[0]['address'], 'the primary identity is the real address, not the key');
+assert_eq('Victim', $akIds[0]['name'], 'the display name comes from the bound identity');
+assert_eq('sales@example.com', $akIds[1]['address'] ?? null, 'aliases come from the bound identity');
+assert_eq([], array_slice(send_as_identities($akAttacker, 'victim@example.com'), 1),
+    'a foreign server inherits no send-as aliases');
+assert_eq('Victim sig', signature_prefix('victim@example.com', $akVictim, 'victim@example.com'),
+    'the bound identity reads its signature');
+assert_eq('', signature_prefix('victim@example.com', $akAttacker, 'victim@example.com'),
+    'a foreign server reads no signature');
+
+// Legacy rows (keyed by the bare email) move only onto the identity whose
+// host and port match the server config stored with them, and only before
+// that identity has settings of its own.
+$akLegacy = 'legacy-claim@example.com';
+db_set_setting($akLegacy, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy, 'imap_port', '993');
+db_set_setting($akLegacy, 'display_name', 'Legacy');
+db_upsert_contact($akLegacy, 'Old Friend', 'old@example.com', false);
+db_put_body($akLegacy, 'INBOX', 7, 'old-body-blob', time());
+assert_false(db_claim_legacy_account($akLegacy, $akAttacker, 'evil.example.com', 993),
+    'a host that does not match the stored config cannot claim legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacy, 'display_name'), 'a refused claim leaves the rows put');
+$akLegacyKey = account_key($akLegacy, 'imap.migadu.com', 993);
+assert_true(db_claim_legacy_account($akLegacy, $akLegacyKey, 'IMAP.Migadu.com', 993),
+    'the matching host and port claim the legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacyKey, 'display_name'), 'claimed settings land on the bound key');
+assert_eq(null, db_get_setting($akLegacy, 'display_name'), 'and leave the bare email empty');
+assert_eq(1, count(db_search_contacts($akLegacyKey, 'old@example.com')), 'claimed contacts move too');
+assert_eq(null, db_get_body($akLegacyKey, 'INBOX', 7),
+    'legacy bodies sealed under the bare-email key are dropped, not moved as dead ciphertext');
+assert_eq(null, db_get_body($akLegacy, 'INBOX', 7), 'and the orphaned legacy row is gone');
+
+$akLegacy2 = 'legacy-claim2@example.com';
+db_set_setting($akLegacy2, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy2, 'imap_port', '993');
+db_set_setting($akLegacy2, 'display_name', 'Legacy Two');
+$akLegacy2Key = account_key($akLegacy2, 'imap.migadu.com', 993);
+db_set_setting($akLegacy2Key, 'display_name', 'Already Bound');
+assert_false(db_claim_legacy_account($akLegacy2, $akLegacy2Key, 'imap.migadu.com', 993),
+    'an identity with settings of its own never claims over them');
+assert_eq('Already Bound', db_get_setting($akLegacy2Key, 'display_name'), 'the bound settings survive');
+assert_eq('Legacy Two', db_get_setting($akLegacy2, 'display_name'), 'the legacy rows stay orphaned, not merged');
+
+// Wiring guards: login binds the key and stores config under it, the claim
+// is gated on a locked or preset server (never a custom host an attacker
+// chose), and SMTP authenticates as the real address.
+$akSrc = file_get_contents(__DIR__ . '/../index.php');
+$akLogin = $fnBody($akSrc, 'handle_login');
+assert_contains("\$_SESSION['account_key'] = \$accountKey;", $akLogin, 'login binds the account key into the session');
+assert_contains('db_set_setting($accountKey, $k, $v)', $akLogin, 'stored server config is keyed by the bound identity');
+assert_not_contains('db_set_setting($email,', $akLogin, 'nothing at login is keyed by the bare email');
+assert_contains('db_claim_legacy_account($email, $accountKey,', $akLogin, 'login offers the legacy claim');
+assert_contains("server_lock()['locked'] || isset(server_presets()[\$preset])", $akLogin,
+    'the claim is gated on a locked or preset server, never a custom host');
+assert_not_contains('smtp_connect($sc[\'server\'], $sc[\'port\'], $me,', $akSrc,
+    'SMTP never authenticates as the account key');
 
 // ------------------------------------------------------------- summary ------+
 summary();

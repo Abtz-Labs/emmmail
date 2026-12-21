@@ -98,6 +98,13 @@ request, shared by all forms (`csrf_page_token()`). The login page is a preset d
 throttles. Test suites refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs
 and dotfiles.
 
+**Local data is bound to the authenticating server.** Every table is keyed by
+`account_key(email, imap_host, imap_port)` (`current_user()`), never by the bare email;
+`current_email()` is only for display, From and the IMAP/SMTP username. A bare-email
+identity proves nothing because anyone can run an IMAP server accepting any password for a
+victim's address. Legacy bare-email rows are claimed only by a locked/preset server whose
+stored host:port matches, and only before the bound identity has settings of its own.
+
 ## Cached bodies are ciphertext
 Message bodies in `message_bodies` are secretbox'd under a key derived from the **mail
 password** at login (`body_key_derive`), not under the server key: the server key protects a
