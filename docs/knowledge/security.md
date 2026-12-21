@@ -103,6 +103,13 @@ peer matches `EMMMAIL_TRUSTED_PROXIES` (IPs/CIDRs, fail-closed); then `X-Forward
 walked right-to-left to the first untrusted hop, and `Client-IP` is never read. Test suites
 refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs and dotfiles.
 
+**Custom mail hosts are fenced.** Presets and the server lock are operator-chosen
+and exempt; custom fields and the domain-derived fallback must resolve only to public
+addresses on IMAP 993/143 or SMTP 587/465/25, unless `EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1`.
+Every resolved answer must be public (mixed answers refuse), and the check runs before any
+connection. Login failures show one generic message with host/errno/banner only in the server
+log, so the pre-auth form is not a port-scan oracle.
+
 **Local data is bound to the authenticating server.** Every table is keyed by
 `account_key(email, imap_host, imap_port)` (`current_user()`), never by the bare email;
 `current_email()` is only for display, From and the IMAP/SMTP username. A bare-email

@@ -5627,15 +5627,183 @@ function server_presets(): array
   ];
 }
 
+// SSRF guard for user-supplied mail hosts. The login form's custom fields --
+// and the host derived from the email domain when they are blank -- are
+// attacker-controlled before authentication, so by default they may only
+// reach a public address on a standard mail port. Presets and the operator's
+// server lock are exempt: those hosts are operator-chosen, not posted (see
+// resolve_mail_config()). A LAN mail server is an explicit operator opt-in.
+// Read at call time, like server_lock(), so the tests can putenv().
+//
+// Residual risk: the check resolves the name, then c-client / the SMTP stream
+// resolve it again to connect, so a hostile DNS answer that changes between
+// the two lookups (rebinding) is not fully excluded. Closing that needs
+// connecting to the validated address while keeping TLS SNI/cert checks on
+// the name, which ext-imap cannot express.
+function mail_private_hosts_allowed(): bool
+{
+  return getenv('EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS') === '1';
+}
+
+// Is $ip inside $cidr? Same address family only; anything unparseable is out.
+function ip_in_cidr(string $ip, string $cidr): bool
+{
+  [$network, $bits] = array_pad(explode('/', $cidr, 2), 2, '');
+  $ipBin = @inet_pton(trim($ip));
+  $netBin = @inet_pton(trim($network));
+  if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin)) {
+    return false;
+  }
+  $bits = (int)$bits;
+  $bytes = intdiv($bits, 8);
+  if ($bytes > 0 && substr($ipBin, 0, $bytes) !== substr($netBin, 0, $bytes)) {
+    return false;
+  }
+  $rest = $bits % 8;
+  if ($rest === 0) {
+    return true;
+  }
+  $mask = (0xFF << (8 - $rest)) & 0xFF;
+  return (ord($ipBin[$bytes]) & $mask) === (ord($netBin[$bytes]) & $mask);
+}
+
+// A globally routable unicast address: not private, loopback, link-local
+// (cloud metadata included), CGNAT, documentation, benchmarking, multicast,
+// or reserved, in either family. IPv4-mapped / NAT64 IPv6 is judged by the
+// IPv4 address it embeds.
+function ip_is_public(string $ip): bool
+{
+  $ip = trim($ip, " \t[]");
+  $bin = @inet_pton($ip);
+  if ($bin === false) {
+    return false;
+  }
+  if (strlen($bin) === 16) {
+    // ::ffff:a.b.c.d (v4-mapped) and 64:ff9b::a.b.c.d (NAT64 well-known).
+    if (substr($bin, 0, 12) === "\0\0\0\0\0\0\0\0\0\0\xFF\xFF"
+      || substr($bin, 0, 12) === "\0\x64\xFF\x9B\0\0\0\0\0\0\0\0") {
+      return ip_is_public((string)inet_ntop(substr($bin, 12)));
+    }
+    foreach ([
+      '::/96',          // unspecified, loopback, v4-compatible
+      '64:ff9b:1::/48', // local-use NAT64
+      '100::/64',       // discard-only
+      '2001::/32',      // Teredo
+      '2001:2::/48',    // benchmarking
+      '2001:db8::/32',  // documentation
+      '2001:20::/28',   // ORCHIDv2
+      '2002::/16',      // 6to4
+      '3fff::/20',      // documentation
+      '5f00::/16',      // SRv6 SIDs
+      'fc00::/7',       // unique-local
+      'fe80::/10',      // link-local
+      'ff00::/8',       // multicast
+    ] as $cidr) {
+      if (ip_in_cidr($ip, $cidr)) return false;
+    }
+    return true;
+  }
+  foreach ([
+    '0.0.0.0/8',       // "this host on this network"
+    '10.0.0.0/8',      // private
+    '100.64.0.0/10',   // CGNAT shared address space
+    '127.0.0.0/8',     // loopback
+    '169.254.0.0/16',  // link-local, cloud metadata included
+    '172.16.0.0/12',   // private
+    '192.0.0.0/24',    // IETF protocol assignments
+    '192.0.2.0/24',    // TEST-NET-1
+    '192.88.99.0/24',  // deprecated 6to4 relay
+    '192.168.0.0/16',  // private
+    '198.18.0.0/15',   // benchmarking
+    '198.51.100.0/24', // TEST-NET-2
+    '203.0.113.0/24',  // TEST-NET-3
+    '224.0.0.0/4',     // multicast
+    '240.0.0.0/4',     // reserved, broadcast included
+  ] as $cidr) {
+    if (ip_in_cidr($ip, $cidr)) return false;
+  }
+  return true;
+}
+
+// Every A/AAAA address a host resolves to, literal IPs included. Union of the
+// system resolver (which honours /etc/hosts and follows CNAMEs) and a DNS
+// query for AAAA, which gethostbynamel() never returns.
+function mail_host_addresses(string $host): array
+{
+  $host = rtrim(trim($host, " \t[]"), '.');
+  if (@inet_pton($host) !== false) {
+    return [$host];
+  }
+  $addrs = gethostbynamel($host) ?: [];
+  foreach (@dns_get_record($host, DNS_A | DNS_AAAA) ?: [] as $record) {
+    if (!empty($record['ip'])) $addrs[] = $record['ip'];
+    if (!empty($record['ipv6'])) $addrs[] = $record['ipv6'];
+  }
+  return array_values(array_unique($addrs));
+}
+
+// Public only when the host resolves and *every* answer is public: a mixed
+// answer is exactly how a name round-robins onto an internal address.
+// $resolver (host -> address list) is injectable so tests stay hermetic.
+function mail_host_is_public(string $host, ?callable $resolver = null): bool
+{
+  $host = rtrim(strtolower(trim($host, " \t[]")), '.');
+  if ($host === '' || $host === 'localhost' || substr($host, -10) === '.localhost') {
+    return false;
+  }
+  if (@inet_pton($host) !== false) {
+    return ip_is_public($host);
+  }
+  $addrs = $resolver !== null ? $resolver($host) : mail_host_addresses($host);
+  if (!$addrs) {
+    return false;
+  }
+  foreach ($addrs as $addr) {
+    if (!ip_is_public((string)$addr)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Why a user-supplied config may not be connected to, or '' when it may. The
+// reason names the host/port for the server log; handle_login() shows the
+// unauthenticated user a generic error instead, so this is no oracle.
+function mail_config_error(array $cfg, ?callable $resolver = null): string
+{
+  $allowedPorts = ['imap' => [993, 143], 'smtp' => [587, 465, 25]];
+  foreach ($allowedPorts as $proto => $ports) {
+    $server = (string)($cfg[$proto]['server'] ?? '');
+    $port = (int)($cfg[$proto]['port'] ?? 0);
+    if ($port < 1 || $port > 65535) {
+      return "$proto port $port for $server is out of range";
+    }
+    if (mail_private_hosts_allowed()) {
+      continue;
+    }
+    if (!in_array($port, $ports, true)) {
+      return "$proto port $port for $server is not a standard mail port";
+    }
+    if (!mail_host_is_public($server, $resolver)) {
+      return "$proto host $server does not resolve to a public address";
+    }
+  }
+  return '';
+}
+
 // Resolve a concrete IMAP/SMTP config from login form input. Accepts either a
 // preset key (imap/smtp values looked up) or explicit custom fields. Blank
 // server falls back to the address domain with default ports/encryption.
-function resolve_mail_config(array $post, string $email): array
+// 'error' is '' when the config may be connected to. A preset is
+// operator-chosen and exempt from the SSRF guard; custom fields and the
+// domain-derived fallback are not, so they are checked here.
+function resolve_mail_config(array $post, string $email, ?callable $resolver = null): array
 {
   $presets = server_presets();
   $cfg = [
     'imap' => ['server' => '', 'port' => MAIL_IMAP_PORT, 'enc' => IMAP_ENCRYPTION],
     'smtp' => ['server' => '', 'port' => MAIL_SMTP_PORT, 'enc' => SMTP_ENCRYPTION],
+    'error' => '',
   ];
 
   $preset = strtolower(trim($post['preset'] ?? ''));
@@ -5662,6 +5830,9 @@ function resolve_mail_config(array $post, string $email): array
     if ($cfg[$proto]['server'] === '') {
       $cfg[$proto]['server'] = mail_host_for($email);
     }
+  }
+  if (!($preset !== '' && isset($presets[$preset]))) {
+    $cfg['error'] = mail_config_error($cfg, $resolver);
   }
   return $cfg;
 }
@@ -6264,11 +6435,7 @@ function handle_login(): void
       exit;
     }
 
-    $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
-    $imapCfg = $cfg['imap'];
-
-    // Brute-force protection: per IP and per account, same window and limit,
-    // so neither rotating IPs nor rotating target accounts buys more guesses.
+    // Brute-force protection, before any resolution or connection attempt.
     $ip = client_ip();
     $failures = max(db_count_recent_failures($ip), db_count_recent_failures_for_email($email));
     if ($failures >= LOGIN_MAX_FAILURES) {
@@ -6276,6 +6443,21 @@ function handle_login(): void
       flash_set('error', 'Too many failed attempts. Please wait and try again.');
       redirect('?page=login');
     }
+
+    // One generic refusal for every failure below: host, errno, and banner
+    // detail would make this an oracle for probing internal addresses. The
+    // detail goes to the server log instead.
+    $genericError = 'Invalid login or unable to connect.';
+    $cfg = server_lock()['config'] ?? resolve_mail_config($_POST, $email);
+    if (!empty($cfg['error'])) {
+      db_record_login_attempt($ip, false, $email);
+      error_log('emmmail: login refused: ' . preg_replace('/\s+/', ' ', $cfg['error']));
+      flash_set('error', $genericError);
+      render_login();
+      exit;
+    }
+    unset($cfg['error']);
+    $imapCfg = $cfg['imap'];
 
     $imap = new MailImap($imapCfg['server'], $imapCfg['port'], $email, $password, $imapCfg['enc']);
     if ($imap->isConnected()) {
@@ -6325,13 +6507,9 @@ function handle_login(): void
       redirect('?page=inbox');
     }
     db_record_login_attempt($ip, false, $email);
-    $errDetail = trim($imap->lastError);
-    if ($errDetail !== '' && $errDetail !== 'Invalid login or unable to connect.') {
-      $msg = 'Unable to connect to ' . h($imapCfg['server']) . ': ' . h($errDetail);
-    } else {
-      $msg = 'Invalid login or unable to connect.';
-    }
-    flash_set('error', $msg);
+    error_log('emmmail: login failed via ' . preg_replace('/\s+/', ' ',
+      $imapCfg['server'] . ':' . $imapCfg['port'] . ': ' . trim($imap->lastError)));
+    flash_set('error', $genericError);
     render_login();
     exit;
   }
