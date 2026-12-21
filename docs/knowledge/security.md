@@ -110,6 +110,12 @@ Every resolved answer must be public (mixed answers refuse), and the check runs 
 connection. Login failures show one generic message with host/errno/banner only in the server
 log, so the pre-auth form is not a port-scan oracle.
 
+**Transport encryption fails closed.** IMAP encryption is allowlisted to `ssl|tls` (and
+`notls` only with `EMMMAIL_ALLOW_PLAINTEXT=1`), SMTP to `tls|ssl`; anything else falls back
+to the secure default, enforced in `resolve_mail_config()` and again in `MailImap`/
+`smtp_connect()`. SMTP `tls` requires STARTTLS and a successful EHLO after TLS before AUTH;
+SMTP `ssl` uses implicit TLS (`ssl://`).
+
 **Local data is bound to the authenticating server.** Every table is keyed by
 `account_key(email, imap_host, imap_port)` (`current_user()`), never by the bare email;
 `current_email()` is only for display, From and the IMAP/SMTP username. A bare-email

@@ -17,6 +17,8 @@ if (php_sapi_name() !== 'cli') {
 }
 
 putenv('EMMMAIL_VERIFY_CERT=0');
+// The stub is a plaintext server on loopback; 'notls' needs the operator opt-in.
+putenv('EMMMAIL_ALLOW_PLAINTEXT=1');
 require_once __DIR__ . '/_harness.php';
 test_suite('imap');
 
