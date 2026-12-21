@@ -1,9 +1,25 @@
 RewriteEngine On
 
-# Block sensitive files
-<FilesMatch "\.(sqlite|sqlite3|db|sql|env|git|bak|htaccess|example)$">
+# Block sensitive files. The SQLite sidecars (-wal/-shm/-journal) hold the
+# same plaintext headers/contacts/settings as the database itself, so they
+# are blocked alongside it; *.md covers README and the docs tree.
+<FilesMatch "\.(sqlite|sqlite3|db|sql|env|bak)(-wal|-shm|-journal)?$">
     Require all denied
 </FilesMatch>
+<FilesMatch "\.(git|htaccess|example|md)$">
+    Require all denied
+</FilesMatch>
+
+# Block dotfiles and dot-directories (.env, .git/, ...). .well-known is the
+# one public dot-directory (ACME challenges), so it stays reachable.
+RewriteCond %{REQUEST_URI} !/\.well-known(/|$)
+RewriteRule (^|/)\. - [F,L]
+
+# Block the test suites and docs: they are not part of the app, and the
+# suites write files (the smoke suite can even send mail) if run over HTTP.
+RewriteRule ^tests(/|$) - [F,L]
+RewriteRule ^tests\.php$ - [F,L]
+RewriteRule ^docs(/|$) - [F,L]
 
 # Block config directory
 RewriteRule ^config/ - [F,L]

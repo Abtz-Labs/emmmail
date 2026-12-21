@@ -371,13 +371,16 @@ Config is via environment variables read at startup.
 | `EMMMAIL_IMAP_HOST` | (empty) | Lock the IMAP host (needs an SMTP host too) |
 | `EMMMAIL_SMTP_HOST` | (empty) | Lock the SMTP host (needs an IMAP host too) |
 | `EMMMAIL_ALLOWED_DOMAINS` | (empty) | Comma-separated email domains allowed to sign in; empty = any |
+| `EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS` | (empty) | Set `1` to let custom mail servers resolve to private/LAN addresses on non-standard ports (see below) |
 | `EMMMAIL_IMAP_PORT` | `993` | Default IMAP port |
 | `EMMMAIL_SMTP_PORT` | `587` | Default SMTP port |
-| `EMMMAIL_IMAP_ENCRYPTION` | `ssl` | Default IMAP transport (`ssl` or `tls`) |
-| `EMMMAIL_SMTP_ENCRYPTION` | `tls` | Default SMTP transport (`tls`) |
+| `EMMMAIL_IMAP_ENCRYPTION` | `ssl` | Default IMAP transport (`ssl` or `tls`; anything else falls back to `ssl`) |
+| `EMMMAIL_SMTP_ENCRYPTION` | `tls` | Default SMTP transport (`tls` = required STARTTLS, or `ssl` = implicit TLS; anything else falls back to `tls`) |
+| `EMMMAIL_ALLOW_PLAINTEXT` | (empty) | Set `1` to allow plaintext IMAP (`notls`) for a trusted LAN server; off by default, and never applies to SMTP |
 | `EMMMAIL_VERIFY_CERT` | `1` | Set `0` to skip TLS certificate verification |
 | `EMMMAIL_CAFILE` | (system) | Path to a CA bundle for SMTP TLS verification |
-| `EMMMAIL_ENCRYPTION_KEY` | dev default | Secret used to encrypt the session password |
+| `EMMMAIL_ENCRYPTION_KEY` | (required) | Secret used to encrypt the session password; sign-in is refused while unset outside `EMMMAIL_DEBUG=1` |
+| `EMMMAIL_TRUSTED_PROXIES` | (empty) | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` the login rate limiter may believe; empty = always use the direct peer address |
 | `EMMMAIL_DEBUG` | `0` | Set `1` to surface PHP errors in the response |
 
 The login form is never prefilled from stored settings before authentication
@@ -399,6 +402,15 @@ An operator can pin the app to one mail server, one sign-in domain, or both.
   provider, a provider set together with a host, or only one of the two hosts.
   The login page then shows an error, and every sign-in is refused. It never
   falls back to the dropdown.
+- **Custom servers are fenced.** A preset or a locked server is
+  operator-chosen and used as-is. Custom fields, and the host derived from
+  the email domain when they are blank, must resolve only to public
+  addresses (private, loopback, link-local, and reserved ranges are refused,
+  in either address family) and use a standard mail port (IMAP 993/143,
+  SMTP 587/465/25). That keeps the unauthenticated login form from probing
+  internal addresses; its error is generic for the same reason, with the
+  detail in the server log. For a mail server on your own LAN, set
+  `EMMMAIL_ALLOW_PRIVATE_MAIL_HOSTS=1` to lift both restrictions.
 - **Allowed domains.** `EMMMAIL_ALLOWED_DOMAINS=example.com,example.org` (commas
   or spaces, case-insensitive) limits sign-in to those domains. Subdomains do not
   count. An address from any other domain gets a friendly error. No connection
@@ -603,11 +615,19 @@ to consider:
   fastcgi_param EMMMAIL_DB_PATH /var/data/emmmail.sqlite;
   ```
 
-- **Encryption key.** Set `EMMMAIL_ENCRYPTION_KEY` to a long random secret. It
-  is used to encrypt the account password held in the server-side session. The
-  built-in default is for development only.
+- **Encryption key.** Set `EMMMAIL_ENCRYPTION_KEY` to a long random secret
+  (e.g. `openssl rand -hex 32`) in the server environment — Emmmail does not
+  load a `.env` file, and `.env.example` is only a reference for the variable
+  names. It encrypts the account password held in the server-side session.
+  The built-in default is public, so sign-in is refused while it is in
+  effect, unless `EMMMAIL_DEBUG=1` (development only). Put
+  `EMMMAIL_DB_PATH` outside the document root too: the in-docroot default
+  relies on `.htaccess` to keep the database and its `-wal`/`-shm` sidecars
+  from being downloaded.
 
-- **Do not deploy the `tests/` directory** to production. It is development-only.
+- **Do not deploy the `tests/` directory** (or `tests.php`) to production.
+  It is development-only. If it is deployed anyway, `.htaccess` blocks it
+  and every suite refuses to run outside the CLI.
 
 ## Contributing
 
