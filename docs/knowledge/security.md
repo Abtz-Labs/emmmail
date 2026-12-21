@@ -92,8 +92,11 @@ applies to any "second copy" of a message.
 ## Session and login
 The password lives only in the session, encrypted with libsodium secretbox. The key is
 server-global (`EMMMAIL_ENCRYPTION_KEY`), not session-scoped; sign-in is refused while it is
-the public built-in default, unless `EMMMAIL_DEBUG=1` or under test. One CSRF token per
-request, shared by all forms (`csrf_page_token()`). The login page is a preset dropdown only
+the public built-in default, unless `EMMMAIL_DEBUG=1` or under test. Without libsodium,
+sign-in is refused before any IMAP connection and session values fail closed (`session_encrypt()`/`session_decrypt()` never fall back to base64 plaintext). One CSRF token per
+request, shared by all forms (`csrf_page_token()`). A successful login runs
+`login_session_reset()` first: clears pre-auth session state, regenerates the id and mints a
+fresh CSRF token before any auth field is set. The login page is a preset dropdown only
 — never auto-detect, and never derive the server from the email domain. `login_attempts`
 throttles. Test suites refuse non-CLI SAPIs, and `.htaccess` blocks DB sidecars, tests, docs
 and dotfiles.
