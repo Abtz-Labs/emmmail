@@ -7,6 +7,14 @@
  * Tier 2: SQLite model tests against a throwaway database.
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 require_once __DIR__ . '/_harness.php';
 test_suite('unit');
 
@@ -111,11 +119,13 @@ $s = sanitize_html('<a href="https://x.io" target="_top" rel="opener">go</a>');
 assert_not_contains('_top', $s, 'a sender target is never kept');
 assert_not_contains('"opener"', $s, 'a sender rel is never kept');
 assert_contains('target="_blank"', $s, 'the app target replaces it');
-// libxml writes an inner tab as %09, and '%' cannot be in a scheme: to the
-// browser this is a RELATIVE app URL, which must not open an unsandboxed tab.
+// Browsers remove tab/newline from a URL before parsing it, so the href is
+// canonicalised the same way before the allowlist check -- and the canonical
+// form is what goes out. (Left as libxml writes it, ht%09tps: would be a
+// RELATIVE app URL carrying a target.)
 $s = sanitize_html('<a href="ht&#9;tps://x.io">go</a>');
-assert_contains('ht%09tps:', $s, 'libxml escapes the inner tab, as this check assumes');
-assert_not_contains('target=', $s, 'an https link split by a tab is relative and gets no target');
+assert_contains('href="https://x.io"', $s, 'an https link split by a tab is canonicalised to https');
+assert_contains('target="_blank"', $s, 'and opens in a new tab like any other https link');
 $noTarget = [
     '<a href="#sec">x</a>'                     => 'an in-page anchor',
     '<a href=" #sec">x</a>'                    => 'an in-page anchor after a space',
@@ -236,6 +246,126 @@ assert_eq(0, $blocked, 'and nothing is reported as blocked');
 $blocked = 0;
 assert_contains('src="https://ok.example/logo.png"', sanitize_html('<img src="https://ok.example/logo.png">'),
     'blocking is off unless asked for');
+
+group('sanitize_html() remote-image blocking cannot be evaded by spelling');
+
+// Browsers resolve backslashes as slashes in special-scheme URLs, so these
+// are the same tracker as https:// -- a prefix check for '//' missed them.
+foreach ([
+    '<img src="https:\\\\t.example/a.png">' => 'a backslash https src',
+    '<img src="\\\\t.example/a.png">'       => 'a backslash scheme-relative src',
+    '<img src="/\\t.example/a.png">'        => 'a mixed slash/backslash src',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains(' src="', $s, $what . ' does not load while blocking');
+    assert_contains('data-blocked-src=', $s, $what . ' is parked for the CTA');
+    assert_eq(1, $blocked, $what . ' is counted');
+}
+
+// A relative src resolves into the app itself: opening the message would fire
+// an authenticated GET (?page=logout, a download, a mark-read). It is not a
+// remote image, so it is dropped outright -- not parked, not counted, or the
+// "show images" CTA would offer to fire it.
+$blocked = 0;
+$s = sanitize_html('<img src="?page=logout"><img src="logo.png">', true, $blocked);
+assert_not_contains('logout', $s, 'a relative app-route src is dropped while blocking');
+assert_not_contains('logo.png', $s, 'and so is any other relative src');
+assert_eq(0, $blocked, 'relative srcs are not counted as remote images');
+
+// The one src that may load while blocking: an inline cid: part, which makes
+// no request at all.
+$blocked = 0;
+$s = sanitize_html('<img src="cid:logo@x.example">', true, $blocked);
+assert_contains(' src="cid:logo@x.example"', $s, 'a cid: src still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// The legacy background attribute follows the same rule.
+$blocked = 0;
+$s = sanitize_html('<td background="https:\\\\t.example/bg.png">x</td>', true, $blocked);
+assert_not_contains('t.example', $s, 'a backslash background does not load while blocking');
+assert_eq(1, $blocked, 'and is counted');
+$blocked = 0;
+$s = sanitize_html('<td background="?page=logout">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative background is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+// CSS: every url() that is not cid: goes while blocking, however spelled.
+foreach ([
+    '<td style="background:url(https:\\\\t.example/bg.png);color:red">x</td>' => 'a backslash url()',
+    '<td style="background:url(\\\\t.example/bg.png);color:red">x</td>'       => 'a scheme-relative backslash url()',
+    '<td style="background:\\75rl(https://t.example/bg.png);color:red">x</td>' => 'an escaped url() name',
+    '<td style="background:url(\\68ttps://t.example/bg.png);color:red">x</td>' => 'an escaped url() scheme',
+    '<td style="background:image-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'image-set() with a string',
+    '<td style="background:-webkit-image-set(url(https://t.example/bg.png) 1x);color:red">x</td>' => '-webkit-image-set()',
+    '<td style="background:\\69mage-set(&quot;https://t.example/bg.png&quot; 1x);color:red">x</td>' => 'an escaped image-set() name',
+    '<td style="background:cross-fade(url(https://t.example/a.png),url(https://t.example/b.png),50%);color:red">x</td>' => 'cross-fade()',
+] as $in => $what) {
+    $blocked = 0;
+    $s = sanitize_html($in, true, $blocked);
+    assert_not_contains('t.example', $s, $what . ' does not load while blocking');
+    assert_contains('color:red', $s, $what . ' leaves the rest of the style intact');
+    assert_eq(1, $blocked, $what . ' is counted once');
+}
+$blocked = 0;
+$s = sanitize_html('<style>.a{background:image-set("https://t.example/bg.png" 1x);color:red}</style>', true, $blocked);
+assert_not_contains('t.example', $s, 'image-set() inside a style block does not load while blocking');
+assert_contains('color:red', $s, 'and the block survives');
+assert_eq(1, $blocked, 'and is counted');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(?page=logout);color:red">x</td>', true, $blocked);
+assert_not_contains('logout', $s, 'a relative CSS url() is dropped while blocking');
+assert_eq(0, $blocked, 'and not counted as a remote image');
+
+$blocked = 0;
+$s = sanitize_html('<td style="background:url(cid:logo@x.example);color:red">x</td>', true, $blocked);
+assert_contains('url(cid:logo@x.example)', $s, 'a cid: CSS url() still loads while blocking');
+assert_eq(0, $blocked, 'and is not counted');
+
+// With the gate open, allowed images behave exactly as before, image-set and
+// backslash spellings included.
+$blocked = 0;
+$s = sanitize_html('<img src="https:\\\\ok.example/logo.png">'
+    . '<td style="background:image-set(&quot;https://ok.example/bg.png&quot; 1x)">y</td>', false, $blocked);
+assert_contains('ok.example/logo.png', $s, 'an allowed message loads a backslash-spelled image');
+assert_contains('ok.example/bg.png', $s, 'and an image-set() one');
+assert_eq(0, $blocked, 'and nothing is reported as blocked');
+
+group('sanitize_html() hrefs are a positive allowlist');
+
+// Only https?://, mailto:, tel: and # may stay. Everything else -- relative
+// app routes, scheme-relative and backslash spellings, other schemes -- is
+// dropped, so a sender link can never point into the app.
+foreach ([
+    '<a href="https://x.io/a">x</a>'  => 'https://x.io/a',
+    '<a href="http://x.io/a">x</a>'   => 'http://x.io/a',
+    '<a href="mailto:a@x.io">x</a>'   => 'mailto:a@x.io',
+    '<a href="tel:+81300000000">x</a>' => 'tel:+81300000000',
+    '<a href="#sec">x</a>'            => '#sec',
+] as $in => $href) {
+    assert_contains('href="' . $href . '"', sanitize_html($in), $href . ' is kept');
+}
+foreach ([
+    '<a href="?page=logout">x</a>'        => 'a relative app route',
+    '<a href="/?page=logout">x</a>'       => 'an absolute app route',
+    '<a href="//x.io/a">x</a>'            => 'a scheme-relative href',
+    '<a href="\\\\x.io/a">x</a>'          => 'a backslash scheme-relative href',
+    '<a href="https:\\\\x.io/a">x</a>'    => 'a backslash https href',
+    '<a href="ftp://x.io/a">x</a>'        => 'an ftp href',
+    '<a href="data:text/html,x">x</a>'    => 'a data href',
+    '<a href="jav&#9;ascript:alert(1)">x</a>' => 'javascript: split by a tab',
+    '<a href="">x</a>'                    => 'an empty href',
+] as $in => $what) {
+    $s = sanitize_html($in);
+    assert_not_contains('href=', $s, $what . ' is dropped');
+    assert_contains('>x</a>', $s, $what . ' keeps its link text');
+}
+// Leading C0/space is stripped before the check, as browsers strip it.
+// (The &#1; entity spelling never reaches us: libxml drops the attribute.)
+$s = sanitize_html('<a href="' . "\x01 https://x.io/a" . '">x</a>');
+assert_contains('href="https://x.io/a"', $s, 'leading C0/space does not hide an https href');
+assert_contains('target="_blank"', $s, 'which still opens in a new tab');
 
 group('sanitize_html() still scrubs the dangerous parts of CSS');
 
@@ -568,6 +698,99 @@ assert_true($sodiumAt < (int)strpos($loginSrc, 'new MailImap'),
 assert_contains("!defined('EMMMAIL_TESTING')", $loginSrc,
     'the sodium refusal is skipped only under testing');
 $lockEnv([]);
+
+// ------------------------------------- default encryption key (F9) -----+
+group('default_encryption_key_refusal(): no sign-in under the public key');
+
+assert_contains('EMMMAIL_ENCRYPTION_KEY', default_encryption_key_refusal(true, false, false),
+    'default key in production is refused, naming the variable to set');
+assert_eq('', default_encryption_key_refusal(false, false, false),
+    'a configured key passes in production');
+assert_eq('', default_encryption_key_refusal(true, true, false),
+    'debug keeps the zero-config dev flow');
+assert_eq('', default_encryption_key_refusal(true, false, true),
+    'testing keeps the zero-config dev flow');
+// This suite itself runs on the default key under EMMMAIL_TESTING, which is
+// exactly the bypass above; login_gate() must not refuse here.
+assert_eq('', login_gate('me@example.com'),
+    'login_gate passes under testing even on the default key');
+$gateSrc = (string)file_get_contents(__DIR__ . '/../index.php');
+assert_contains('default_encryption_key_refusal(', $gateSrc,
+    'login_gate() checks the default key before any IMAP connection');
+assert_contains("error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset", $gateSrc,
+    'the refusal is logged with the operator fix');
+
+// ------------------------------------------ webroot exposure (F5) ------+
+group('webroot exposure: .htaccess, CLI guards, .env.example (source-level)');
+
+$htaccess = (string)file_get_contents(__DIR__ . '/../.htaccess');
+// Every FilesMatch pattern, applied the way Apache applies it: to the
+// basename of the file being served.
+preg_match_all('/<FilesMatch "([^"]+)">/', $htaccess, $fm);
+$filesMatch = function (string $basename) use ($fm): bool {
+    foreach ($fm[1] as $pattern) {
+        if (preg_match('/' . $pattern . '/', $basename)) return true;
+    }
+    return false;
+};
+foreach (['emmmail.sqlite', 'emmmail.sqlite-wal', 'emmmail.sqlite-shm',
+          'emmmail.sqlite-journal', 'emmmail.sqlite3-wal', 'data.db-journal',
+          '.env', '.htaccess', 'README.md', 'security.md'] as $blocked) {
+    assert_true($filesMatch($blocked), ".htaccess FilesMatch blocks $blocked");
+}
+assert_false($filesMatch('index.php'), '.htaccess does not block the app itself');
+
+// Every RewriteRule pattern, applied to the request path.
+preg_match_all('/^RewriteRule (\S+) - \[F,L\]$/m', $htaccess, $rm);
+$rewriteBlocked = function (string $path) use ($rm): bool {
+    foreach ($rm[1] as $pattern) {
+        if (preg_match('#' . $pattern . '#', $path)) return true;
+    }
+    return false;
+};
+foreach (['tests/unit.php', 'tests/run.php', 'tests', 'tests.php',
+          'docs/knowledge/security.md', 'docs', '.git/config', '.env',
+          'sub/.hidden/file'] as $blocked) {
+    assert_true($rewriteBlocked($blocked), ".htaccess RewriteRule blocks $blocked");
+}
+assert_contains('RewriteCond %{REQUEST_URI} !/\.well-known(/|$)', $htaccess,
+    '.well-known stays reachable for ACME challenges');
+assert_false($rewriteBlocked('index.php'), '.htaccess does not rewrite-block the app');
+
+// CLI-only guards: present, and ahead of anything that does work.
+$cliGuarded = [
+    'tests/run.php'       => "define('EMMMAIL_TEST_RUNNER'",
+    'tests/unit.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/js.php'        => "require_once __DIR__ . '/_harness.php'",
+    'tests/imap.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/smoke.php'     => "require_once __DIR__ . '/_harness.php'",
+    'tests/_harness.php'  => "define('EMMMAIL_TESTING'",
+    'tests/_imap_stub.php' => '$port',
+    'tests.php'           => '$GLOBALS[' . "'TEST_DB_PATH']",
+];
+foreach ($cliGuarded as $file => $firstWork) {
+    $src = (string)file_get_contents(__DIR__ . '/../' . $file);
+    $guardAt = strpos($src, "php_sapi_name() !== 'cli'");
+    assert_true($guardAt !== false, "$file refuses non-CLI SAPIs");
+    assert_contains('http_response_code(403)', $src, "$file answers 403 over HTTP");
+    assert_true($guardAt !== false && $guardAt < (int)strpos($src, $firstWork),
+        "$file guard runs before any test work");
+}
+
+// .env.example names only variables the app actually reads, and says the
+// file itself is never loaded.
+$envExample = (string)file_get_contents(__DIR__ . '/../.env.example');
+assert_contains('EMMMAIL_ENCRYPTION_KEY=', $envExample,
+    '.env.example uses the real encryption-key variable');
+assert_contains('EMMMAIL_DB_PATH=', $envExample,
+    '.env.example uses the real database-path variable');
+assert_contains('does NOT load a .env file', $envExample,
+    '.env.example says the app never loads it');
+assert_contains('OUTSIDE the', $envExample,
+    '.env.example puts the database outside the document root');
+foreach (['EMMMAIL_KEY=', 'EMMMAIL_DB=', 'EMMMAIL_ATTACHMENTS', 'EMMMAIL_SYNC_INTERVAL'] as $dead) {
+    assert_not_contains($dead, $envExample, ".env.example drops the dead $dead name");
+}
 
 // ------------------------------------------------------- tls_ssl_options() -+
 group('tls_ssl_options()');
@@ -1629,11 +1852,24 @@ assert_eq('ok', folder_empty_check('Trash'), 'Trash may be emptied');
 assert_eq('ok', folder_empty_check('Junk'), 'Junk may be emptied');
 assert_eq('ok', folder_empty_check('Spam'), 'Spam may be emptied');
 assert_eq('ok', folder_empty_check('INBOX.Trash'), 'a nested Trash may be emptied');
-// Known gap, deliberately not papered over here: isTrashFolder() matches on the
-// substring 'trash'/'kosz' or an exact name, so a nested 'INBOX.Deleted Items'
-// is not recognised as Trash anywhere in the app -- sidebar order and the delete
-// path included. Widening it belongs with those, not in this gate.
-assert_eq('refused', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is not recognised yet');
+assert_eq('ok', folder_empty_check('INBOX/Trash'), 'a slash-nested Trash may be emptied');
+assert_eq('ok', folder_empty_check('[Gmail]/Trash'), 'a Gmail Trash may be emptied');
+assert_eq('ok', folder_empty_check('inbox.trash'), 'the final segment match is case-insensitive');
+assert_eq('ok', folder_empty_check('INBOX.Deleted Items'), 'a nested Deleted Items is an exact final segment');
+assert_eq('ok', folder_empty_check('INBOX.Junk E-mail'), 'a nested Junk E-mail may be emptied');
+// The substring classifiers pass these; the destructive gate must not.
+assert_eq('refused', folder_empty_check('Work/Trash-2024'), 'Trash-2024 is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('Trash-2024'), 'nor a top-level Trash-2024');
+assert_eq('refused', folder_empty_check('NotSpam'), 'NotSpam is an ordinary folder, never emptied');
+assert_eq('refused', folder_empty_check('INBOX.NotJunk'), 'nor a nested NotJunk');
+assert_eq('refused', folder_empty_check('Trash/Work'), 'Trash as a parent segment does not make the child Trash');
+assert_eq('refused', folder_empty_check("Trash\r\nDELETE"), 'an unsafe folder name is refused outright');
+// A mapped Trash/Spam is the resolved one, by exact full name only.
+assert_eq('ok', folder_empty_check('Work/Bin', ['trash' => 'Work/Bin']), 'a mapped Trash may be emptied');
+assert_eq('ok', folder_empty_check('work/bin', ['trash' => 'Work/Bin']), 'the mapped match is case-insensitive');
+assert_eq('refused', folder_empty_check('Other/Bin', ['trash' => 'Work/Bin']),
+    'a mapped name does not bless the same final segment elsewhere');
+assert_eq('ok', folder_empty_check('Bulk', ['spam' => 'Bulk']), 'a mapped Spam may be emptied');
 assert_eq('refused', folder_empty_check('INBOX'), 'INBOX may never be emptied');
 assert_eq('refused', folder_empty_check('Archive'), 'nor an ordinary folder');
 assert_eq('refused', folder_empty_check('Sent'), 'nor Sent');
@@ -1643,7 +1879,8 @@ group('?page=emptyFolder replaces the trash-only route');
 
 $emptySrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains("case 'emptyFolder':", $emptySrc, 'the route exists');
-assert_contains('folder_empty_check($folder)', $emptySrc, 'and the gate runs before anything is deleted');
+assert_contains('folder_empty_check($folder, $folderMap)', $emptySrc,
+    'and the gate runs, with the folder map, before anything is deleted');
 assert_not_contains("case 'emptyTrash':", $emptySrc, 'the trash-only route is gone');
 assert_not_contains('function handle_empty_trash', $emptySrc, 'and so is its handler');
 assert_not_contains('public function emptyTrash', $emptySrc, 'emptyFolder() is the only wiper');
@@ -1703,6 +1940,64 @@ assert_false(imap_folder_name_is_safe("INBOX\r\nA001 DELETE"), 'CRLF injection r
 assert_false(imap_folder_name_is_safe("INBOX\x00"), 'NUL byte rejected');
 assert_false(imap_folder_name_is_safe(''), 'empty name rejected');
 assert_false(imap_folder_name_is_safe(str_repeat('a', 300)), 'absurdly long name rejected');
+
+group('imap_search_query_clean(): no CR/LF or control chars reach TEXT "..."');
+
+assert_eq('hello world', imap_search_query_clean('hello world'), 'a plain query passes through');
+assert_eq('ab', imap_search_query_clean("a\r\nb"), 'CR/LF are stripped, not sent');
+assert_eq('ab', imap_search_query_clean("a\x00\x1f\x7fb"), 'NUL and other control chars are stripped');
+assert_eq('ab', imap_search_query_clean('a"b'), 'quotes cannot break out of the quoted criteria');
+assert_eq('ab', imap_search_query_clean('a\\b'), 'backslashes cannot escape the closing quote');
+assert_eq('zażółć', imap_search_query_clean('zażółć'), 'non-ascii text survives');
+
+group('MailImap enforces folder safety centrally, not per caller');
+
+// No connection (ext-imap absent here, unreachable port elsewhere): every
+// entry point must refuse an unsafe name before any c-client call.
+$guardImap = new MailImap('127.0.0.1', 1, 'u@example.com', 'pw', 'ssl', "INBOX}\r\nDELETE");
+assert_false($guardImap->isConnected(), 'an unsafe constructor mailbox never connects as that mailbox');
+assert_false($guardImap->selectFolder("INBOX}\r\nDELETE"), 'selectFolder() refuses an unsafe name');
+assert_eq(null, $guardImap->statusFor('INBOX}'), 'statusFor() refuses an unsafe name');
+assert_false($guardImap->appendToFolder('INBOX}', 'raw'), 'appendToFolder() refuses an unsafe name');
+assert_false($guardImap->createFolder('INBOX}'), 'createFolder() refuses an unsafe name');
+assert_false($guardImap->deleteFolder('INBOX}'), 'deleteFolder() refuses an unsafe name');
+assert_eq(0, $guardImap->moveManyToFolder([1], 'INBOX}'), 'moveManyToFolder() refuses an unsafe destination');
+assert_false($guardImap->moveToFolder(1, 'INBOX}'), 'moveToFolder() refuses an unsafe destination');
+
+$guardSrc = file_get_contents(__DIR__ . '/../index.php');
+$methodBody = function ($name) use ($guardSrc) {
+    $start = (int)strpos($guardSrc, 'function ' . $name . '(');
+    return substr($guardSrc, $start, (int)strpos($guardSrc, "\n  }\n", $start) - $start);
+};
+assert_contains('imap_folder_name_is_safe($folder) ? $this->serverPrefix . $folder : null',
+    $methodBody('fullPath'), 'fullPath() is the central gate: unsafe names yield null');
+foreach (['selectFolder', 'statusFor', 'appendToFolder', 'createFolder', 'deleteFolder'] as $m) {
+    assert_true(strpos($methodBody($m), 'fullPath($folder)') !== false
+        || strpos($methodBody($m), 'imap_folder_name_is_safe($folder)') !== false,
+        $m . '() goes through the central folder gate');
+}
+assert_contains('imap_folder_name_is_safe($dest)', $methodBody('moveManyToFolder'),
+    'the one mover validates its destination');
+assert_contains('imap_search_query_clean($query)', $methodBody('searchEmails'),
+    'searchEmails() cleans the query before building TEXT criteria');
+assert_not_contains("str_replace(['\"', '\\\\'], '', $query)", $methodBody('searchEmails'),
+    'the old quote-only search strip is gone');
+
+group('MailImap::isExactTrashFolder()/isExactJunkFolder(): destructive gates match exactly');
+
+assert_true(MailImap::isExactTrashFolder('Trash'), 'Trash');
+assert_true(MailImap::isExactTrashFolder('INBOX.Trash'), 'INBOX.Trash keeps working');
+assert_true(MailImap::isExactTrashFolder('INBOX.Deleted Items'), 'a nested Deleted Items');
+assert_false(MailImap::isExactTrashFolder('Work/Trash-2024'), 'Work/Trash-2024 is not Trash');
+assert_false(MailImap::isExactTrashFolder('Trashy'), 'Trashy is not Trash');
+assert_true(MailImap::isExactTrashFolder('Papier', ['trash' => 'Papier']), 'a mapped Trash is Trash');
+assert_false(MailImap::isExactTrashFolder('Other/Papier', ['trash' => 'Papier']),
+    'the map matches the full name, not the final segment');
+assert_true(MailImap::isExactJunkFolder('Spam'), 'Spam');
+assert_true(MailImap::isExactJunkFolder('INBOX.Junk'), 'INBOX.Junk keeps working');
+assert_false(MailImap::isExactJunkFolder('NotSpam'), 'NotSpam is not Junk');
+assert_false(MailImap::isExactJunkFolder('Spam-2024'), 'Spam-2024 is not Junk');
+assert_true(MailImap::isExactJunkFolder('Bulk', ['spam' => 'Bulk']), 'a mapped Spam is Junk');
 
 // ------------------------------------------- sync decision (Phase 3) --------+
 group('sync_decide()');
@@ -2616,9 +2911,9 @@ assert_not_contains("Best regards,\n\n\n", $sigFwdBody, 'and no double blank lin
 // The reply, the forward and the blank compose are the paths that lost it in a
 // merge. Each one names the identity it signs for.
 $mergeSrc = file_get_contents(__DIR__ . '/../index.php');
-assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $me);'),
+assert_eq(1, substr_count($mergeSrc, '$sigPrefix = signature_prefix($from, $account ?? $me, $me);'),
     'the reply signs for the identity it is sent from');
-assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($me, $me);'),
+assert_eq(2, substr_count($mergeSrc, '$sigPrefix = signature_prefix($addr, $me, $addr);'),
     'the forward and the blank compose sign for the account');
 assert_eq(2, substr_count($mergeSrc, "'body'        => \$sigPrefix . \$quote,"),
     'the reply and the forward put it above the quote');
@@ -3354,18 +3649,21 @@ foreach ($bulkBodies as $fn => $body) {
 
 // Trash means permanent: the delete handler must branch on the folder, not call
 // the move path, or "Delete" on a message already in Trash would refile it.
-assert_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'], 'delete checks for Trash');
+assert_contains('MailImap::isExactTrashFolder($folder, $folderMap)', $bulkBodies['handle_delete'],
+    'delete checks for exact Trash, with the folder map');
+assert_not_contains('MailImap::isTrashFolder($folder)', $bulkBodies['handle_delete'],
+    'delete never permanent-deletes on a substring match');
 // Body-scoped per branch, not one "calls a *Many variant" guard for the whole
 // function: a single guard passes with the two calls swapped, and the swap
 // destroys mail in one direction and silently refiles it in the other. Deleting
 // something already in Trash must permanently delete; deleting anything else
 // must move it to Trash.
 $delBody = $bulkBodies['handle_delete'];
-$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))'));
+$trashBranch = substr($delBody, (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))'));
 $trashBranch = substr($trashBranch, 0, (int)strpos($trashBranch, "\n  }\n"));
 assert_contains('deleteManyByUid($uids)', $trashBranch, 'the Trash branch is the permanent one');
 assert_not_contains('moveManyToTrash($uids)', $trashBranch, 'and it never refiles a message that is already in Trash');
-$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isTrashFolder($folder))')) + 4);
+$afterTrash = substr($delBody, (int)strpos($delBody, "\n  }\n", (int)strpos($delBody, 'if (MailImap::isExactTrashFolder($folder, $folderMap))')) + 4);
 assert_contains('moveManyToTrash($uids)', $afterTrash, 'the ordinary branch moves to Trash instead of deleting');
 assert_not_contains('deleteManyByUid($uids)', $afterTrash, 'and it never permanently deletes from a live folder');
 
@@ -6041,7 +6339,7 @@ group('render_compose() adds each identity signature for the view');
 $psRcSrc = file_get_contents(__DIR__ . '/../index.php');
 $psRcAt = strpos($psRcSrc, 'function render_compose(');
 $psRcBody = $psRcAt === false ? '' : substr($psRcSrc, $psRcAt, strpos($psRcSrc, "\nfunction ", $psRcAt + 10) - $psRcAt);
-assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me);", $psRcBody,
+assert_contains("\$d['identities'][\$i]['signature'] = signature_prefix((string)\$identity['address'], \$me, current_email());", $psRcBody,
     'render_compose gives every identity its own signature');
 
 group('view_settings() renders a signature box for each alias');
@@ -6089,7 +6387,7 @@ assert_contains("db_set_setting(\$me, 'send_as_signatures'", $psHsBody, 'and sto
 assert_contains('JSON_INVALID_UTF8_SUBSTITUTE', $psHsBody, 'one bad byte cannot wipe the whole map');
 // Without the boxes on the page, the next save would post no signatures and
 // wipe the map.
-assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me)],", $psHsBody,
+assert_contains("fn(array \$alias) => \$alias + ['signature' => signature_prefix(\$alias['address'], \$me, current_email())],", $psHsBody,
     'the settings page renders a box for each saved alias');
 
 group('send-as wiring (source guards)');
@@ -6097,16 +6395,16 @@ group('send-as wiring (source guards)');
 $saSrc = file_get_contents(__DIR__ . '/../index.php');
 assert_contains('send_as_parse(is_string($_POST[\'send_as\']', $saSrc, 'handle_settings parses the posted list');
 assert_contains("db_set_setting(\$me, 'send_as'", $saSrc, 'handle_settings stores the normalized list');
-assert_contains('identity_resolve($requested, $identities, $me)', $saSrc, 'the send path resolves the posted from');
+assert_contains('identity_resolve($requested, $identities, $addr)', $saSrc, 'the send path resolves the posted from');
 assert_eq(2, substr_count($saSrc, "is_string(\$_POST['from'] ?? null)"),
     'only the send and draft paths read the posted from, each behind a string check');
-assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $me)'),
+assert_eq(2, substr_count($saSrc, 'identity_resolve($requested, $identities, $addr)'),
     'and both pass it through identity_resolve');
 assert_contains('smtp_build_raw_message($from,', $saSrc, 'the From header is built from the resolved address');
 assert_contains('smtp_send($smtp, $from,', $saSrc, 'the envelope uses the resolved address');
 assert_true((bool)preg_match('/[\'"]from[\'"]\s*=>\s*\$from/', $saSrc),
     'the undo queue keeps the resolved address');
-assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$me)", $saSrc,
+assert_contains("identity_resolve((string)(\$email['from_address'] ?? ''), \$identities, \$addr)", $saSrc,
     'a draft restores its own From');
 assert_contains("'own_addresses' => own_identity_addresses", $saSrc,
     'the reader fills the own-address list for reply-all');
@@ -6239,6 +6537,110 @@ group('compose From select styling');
 assert_contains('.compose-row select', css_inline(), 'the From select has a composer rule');
 assert_contains('.compose-row select:focus,', css_inline(), 'a :focus fallback covers older browsers');
 assert_contains('.compose-row select:focus-visible', css_inline(), 'and a visible keyboard focus ring');
+
+group('account identity binding: local data is keyed by email + IMAP host + port');
+
+// The account key is what every local table is keyed by (current_user());
+// the bare address survives only as current_email() for display, From and
+// the IMAP/SMTP username. A server that accepts any password for the
+// victim's address therefore lands on a different, empty identity.
+$akVictim = account_key('Victim@Example.com ', 'IMAP.Migadu.com', 993);
+assert_eq(account_key('victim@example.com', 'imap.migadu.com', 993), $akVictim,
+    'email and host are trimmed and lowercased');
+assert_true($akVictim !== account_key('victim@example.com', 'evil.example.com', 993),
+    'same email on a different IMAP host is a different account');
+assert_true($akVictim !== account_key('victim@example.com', 'imap.migadu.com', 143),
+    'same email and host on a different port is a different account');
+assert_true($akVictim !== 'victim@example.com', 'the key is never the bare email');
+
+$akAttacker = account_key('victim@example.com', 'evil.example.com', 993);
+db_set_setting($akVictim, 'display_name', 'Victim');
+db_upsert_contact($akVictim, 'Friend', 'friend@example.com', false);
+assert_eq(null, db_get_setting($akAttacker, 'display_name'),
+    'a foreign server sees none of the victim settings');
+assert_eq([], db_search_contacts($akAttacker, 'friend'),
+    'a foreign server sees none of the victim contacts');
+assert_eq(1, count(db_search_contacts($akVictim, 'friend')),
+    'the bound identity still sees its own contacts');
+
+// Session derivation: the key set at login wins, then the session mail
+// config, then the bare email (a session with no server bound, as the
+// older tests set up).
+$akPrevSession = [$_SESSION['email'] ?? null, $_SESSION['mail_config'] ?? null, $_SESSION['account_key'] ?? null];
+$_SESSION['email'] = 'Victim@Example.com';
+unset($_SESSION['account_key']);
+$_SESSION['mail_config'] = ['imap' => ['server' => 'IMAP.Migadu.com', 'port' => 993, 'enc' => 'ssl']];
+assert_eq($akVictim, current_user(), 'the session mail config derives the bound key');
+assert_eq('Victim@Example.com', current_email(), 'the real address is kept as posted');
+$_SESSION['account_key'] = $akAttacker;
+assert_eq($akAttacker, current_user(), 'the key bound at login wins over derivation');
+unset($_SESSION['account_key'], $_SESSION['mail_config']);
+assert_eq('Victim@Example.com', current_user(), 'no server bound: bare-email fallback');
+[$_SESSION['email'], $_SESSION['mail_config'], $_SESSION['account_key']] = $akPrevSession;
+foreach (['email', 'mail_config', 'account_key'] as $akK) {
+    if ($_SESSION[$akK] === null) unset($_SESSION[$akK]);
+}
+
+// Identities and signatures read by account key but name the real address.
+db_set_setting($akVictim, 'send_as', 'Sales <sales@example.com>');
+db_set_setting($akVictim, 'signature', 'Victim sig');
+$akIds = send_as_identities($akVictim, 'victim@example.com');
+assert_eq('victim@example.com', $akIds[0]['address'], 'the primary identity is the real address, not the key');
+assert_eq('Victim', $akIds[0]['name'], 'the display name comes from the bound identity');
+assert_eq('sales@example.com', $akIds[1]['address'] ?? null, 'aliases come from the bound identity');
+assert_eq([], array_slice(send_as_identities($akAttacker, 'victim@example.com'), 1),
+    'a foreign server inherits no send-as aliases');
+assert_eq('Victim sig', signature_prefix('victim@example.com', $akVictim, 'victim@example.com'),
+    'the bound identity reads its signature');
+assert_eq('', signature_prefix('victim@example.com', $akAttacker, 'victim@example.com'),
+    'a foreign server reads no signature');
+
+// Legacy rows (keyed by the bare email) move only onto the identity whose
+// host and port match the server config stored with them, and only before
+// that identity has settings of its own.
+$akLegacy = 'legacy-claim@example.com';
+db_set_setting($akLegacy, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy, 'imap_port', '993');
+db_set_setting($akLegacy, 'display_name', 'Legacy');
+db_upsert_contact($akLegacy, 'Old Friend', 'old@example.com', false);
+db_put_body($akLegacy, 'INBOX', 7, 'old-body-blob', time());
+assert_false(db_claim_legacy_account($akLegacy, $akAttacker, 'evil.example.com', 993),
+    'a host that does not match the stored config cannot claim legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacy, 'display_name'), 'a refused claim leaves the rows put');
+$akLegacyKey = account_key($akLegacy, 'imap.migadu.com', 993);
+assert_true(db_claim_legacy_account($akLegacy, $akLegacyKey, 'IMAP.Migadu.com', 993),
+    'the matching host and port claim the legacy rows');
+assert_eq('Legacy', db_get_setting($akLegacyKey, 'display_name'), 'claimed settings land on the bound key');
+assert_eq(null, db_get_setting($akLegacy, 'display_name'), 'and leave the bare email empty');
+assert_eq(1, count(db_search_contacts($akLegacyKey, 'old@example.com')), 'claimed contacts move too');
+assert_eq(null, db_get_body($akLegacyKey, 'INBOX', 7),
+    'legacy bodies sealed under the bare-email key are dropped, not moved as dead ciphertext');
+assert_eq(null, db_get_body($akLegacy, 'INBOX', 7), 'and the orphaned legacy row is gone');
+
+$akLegacy2 = 'legacy-claim2@example.com';
+db_set_setting($akLegacy2, 'imap_server', 'imap.migadu.com');
+db_set_setting($akLegacy2, 'imap_port', '993');
+db_set_setting($akLegacy2, 'display_name', 'Legacy Two');
+$akLegacy2Key = account_key($akLegacy2, 'imap.migadu.com', 993);
+db_set_setting($akLegacy2Key, 'display_name', 'Already Bound');
+assert_false(db_claim_legacy_account($akLegacy2, $akLegacy2Key, 'imap.migadu.com', 993),
+    'an identity with settings of its own never claims over them');
+assert_eq('Already Bound', db_get_setting($akLegacy2Key, 'display_name'), 'the bound settings survive');
+assert_eq('Legacy Two', db_get_setting($akLegacy2, 'display_name'), 'the legacy rows stay orphaned, not merged');
+
+// Wiring guards: login binds the key and stores config under it, the claim
+// is gated on a locked or preset server (never a custom host an attacker
+// chose), and SMTP authenticates as the real address.
+$akSrc = file_get_contents(__DIR__ . '/../index.php');
+$akLogin = $fnBody($akSrc, 'handle_login');
+assert_contains("\$_SESSION['account_key'] = \$accountKey;", $akLogin, 'login binds the account key into the session');
+assert_contains('db_set_setting($accountKey, $k, $v)', $akLogin, 'stored server config is keyed by the bound identity');
+assert_not_contains('db_set_setting($email,', $akLogin, 'nothing at login is keyed by the bare email');
+assert_contains('db_claim_legacy_account($email, $accountKey,', $akLogin, 'login offers the legacy claim');
+assert_contains("server_lock()['locked'] || isset(server_presets()[\$preset])", $akLogin,
+    'the claim is gated on a locked or preset server, never a custom host');
+assert_not_contains('smtp_connect($sc[\'server\'], $sc[\'port\'], $me,', $akSrc,
+    'SMTP never authenticates as the account key');
 
 // ------------------------------------------------------------- summary ------+
 summary();
