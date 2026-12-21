@@ -26,11 +26,15 @@ mailbox password.
 ## Production deployment (webmail.abtz.co)
 - `vps-4` under `abtz2`, Hestia layout: releases in
   `/home/abtz2/web/webmail.abtz.co`, document root `public_html`, data in `private/`.
+  SSH is tunnel-only: use the `n4-abtz2` alias (Cloudflare Access/cloudflared);
+  the raw host IP no longer accepts port 22.
 - `bare.config.json` is **git-ignored**: it carries the production
   `EMMMAIL_ENCRYPTION_KEY` used by the deploy post-script.
 - `SetEnv` does **not** reach PHP-FPM through `mod_proxy_fcgi`. The post-script
   appends `ProxyFCGISetEnvIf "true" NAME "value"` to each release's `.htaccess`
-  instead. Hestia runs this domain on PHP 8.1 with `ext-imap`.
+  instead (DB path, allowed domains, provider, encryption key, and
+  `EMMMAIL_TRUSTED_PROXIES` for the local nginx/cloudflared peers). Hestia runs
+  this domain on PHP 8.1 with `ext-imap`.
 - Production lock: `EMMMAIL_ALLOWED_DOMAINS=abtz.co` and
   `EMMMAIL_PROVIDER=migadu`. Both are read per request. `EMMMAIL_FORCE_PRESET` is **gone**:
   the code ignores it, so a stale one shows the server picker again.
@@ -41,10 +45,13 @@ and creates `releases/<timestamp>-<version>` under `/home/abtz2/web/webmail.abtz
 Use `--minor` or `--major` for a feature or breaking release, and `--no-bump` to reuse
 the version.
 
-The local `preScripts` entry in the git-ignored `bare.config.json` runs after the bump
-and before packaging. It syncs `APP_VERSION` in `index.php` to the `package.json`
-version, then commits and pushes `package.json` + `index.php`. It refuses when
-`index.php` has other uncommitted changes, so commit code before releasing.
+`package.json` is **git-ignored** (it exists locally only for `bare`). The local
+`preScripts` entry in the git-ignored `bare.config.json` runs after the bump and
+before packaging: it syncs `APP_VERSION` in `index.php` to the `package.json` version,
+then commits and pushes `index.php` as `Release <version>`. It refuses when
+`index.php` has uncommitted changes, so commit code before releasing. To bump
+manually, update both `package.json` and `APP_VERSION`, commit/push `index.php`,
+and run `bare deploy --no-bump`.
 
 `bare list` shows current/previous, `bare use <id>` switches release, `bare cleanup`
 prunes to `keepReleases`. `bare` alone prints help. **Never pass `--help` to a
