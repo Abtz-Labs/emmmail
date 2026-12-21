@@ -7,6 +7,14 @@
  * Tier 2: SQLite model tests against a throwaway database.
  */
 
+// CLI only: deployed under a web root, an unauthenticated request must not
+// run the suites (they write files; smoke can send mail). .htaccess blocks
+// tests/ too, but servers that ignore it get this guard instead.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    exit;
+}
+
 require_once __DIR__ . '/_harness.php';
 test_suite('unit');
 
@@ -634,6 +642,99 @@ assert_true($gateAt < (int)strpos($loginSrc, 'new MailImap'), 'the gate runs bef
 assert_contains("server_lock()['config'] ?? resolve_mail_config(", $loginSrc,
     'a locked server ignores the posted preset and custom fields');
 $lockEnv([]);
+
+// ------------------------------------- default encryption key (F9) -----+
+group('default_encryption_key_refusal(): no sign-in under the public key');
+
+assert_contains('EMMMAIL_ENCRYPTION_KEY', default_encryption_key_refusal(true, false, false),
+    'default key in production is refused, naming the variable to set');
+assert_eq('', default_encryption_key_refusal(false, false, false),
+    'a configured key passes in production');
+assert_eq('', default_encryption_key_refusal(true, true, false),
+    'debug keeps the zero-config dev flow');
+assert_eq('', default_encryption_key_refusal(true, false, true),
+    'testing keeps the zero-config dev flow');
+// This suite itself runs on the default key under EMMMAIL_TESTING, which is
+// exactly the bypass above; login_gate() must not refuse here.
+assert_eq('', login_gate('me@example.com'),
+    'login_gate passes under testing even on the default key');
+$gateSrc = (string)file_get_contents(__DIR__ . '/../index.php');
+assert_contains('default_encryption_key_refusal(', $gateSrc,
+    'login_gate() checks the default key before any IMAP connection');
+assert_contains("error_log('Emmmail: sign-in refused: EMMMAIL_ENCRYPTION_KEY is unset", $gateSrc,
+    'the refusal is logged with the operator fix');
+
+// ------------------------------------------ webroot exposure (F5) ------+
+group('webroot exposure: .htaccess, CLI guards, .env.example (source-level)');
+
+$htaccess = (string)file_get_contents(__DIR__ . '/../.htaccess');
+// Every FilesMatch pattern, applied the way Apache applies it: to the
+// basename of the file being served.
+preg_match_all('/<FilesMatch "([^"]+)">/', $htaccess, $fm);
+$filesMatch = function (string $basename) use ($fm): bool {
+    foreach ($fm[1] as $pattern) {
+        if (preg_match('/' . $pattern . '/', $basename)) return true;
+    }
+    return false;
+};
+foreach (['emmmail.sqlite', 'emmmail.sqlite-wal', 'emmmail.sqlite-shm',
+          'emmmail.sqlite-journal', 'emmmail.sqlite3-wal', 'data.db-journal',
+          '.env', '.htaccess', 'README.md', 'security.md'] as $blocked) {
+    assert_true($filesMatch($blocked), ".htaccess FilesMatch blocks $blocked");
+}
+assert_false($filesMatch('index.php'), '.htaccess does not block the app itself');
+
+// Every RewriteRule pattern, applied to the request path.
+preg_match_all('/^RewriteRule (\S+) - \[F,L\]$/m', $htaccess, $rm);
+$rewriteBlocked = function (string $path) use ($rm): bool {
+    foreach ($rm[1] as $pattern) {
+        if (preg_match('#' . $pattern . '#', $path)) return true;
+    }
+    return false;
+};
+foreach (['tests/unit.php', 'tests/run.php', 'tests', 'tests.php',
+          'docs/knowledge/security.md', 'docs', '.git/config', '.env',
+          'sub/.hidden/file'] as $blocked) {
+    assert_true($rewriteBlocked($blocked), ".htaccess RewriteRule blocks $blocked");
+}
+assert_contains('RewriteCond %{REQUEST_URI} !/\.well-known(/|$)', $htaccess,
+    '.well-known stays reachable for ACME challenges');
+assert_false($rewriteBlocked('index.php'), '.htaccess does not rewrite-block the app');
+
+// CLI-only guards: present, and ahead of anything that does work.
+$cliGuarded = [
+    'tests/run.php'       => "define('EMMMAIL_TEST_RUNNER'",
+    'tests/unit.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/js.php'        => "require_once __DIR__ . '/_harness.php'",
+    'tests/imap.php'      => "require_once __DIR__ . '/_harness.php'",
+    'tests/smoke.php'     => "require_once __DIR__ . '/_harness.php'",
+    'tests/_harness.php'  => "define('EMMMAIL_TESTING'",
+    'tests/_imap_stub.php' => '$port',
+    'tests.php'           => '$GLOBALS[' . "'TEST_DB_PATH']",
+];
+foreach ($cliGuarded as $file => $firstWork) {
+    $src = (string)file_get_contents(__DIR__ . '/../' . $file);
+    $guardAt = strpos($src, "php_sapi_name() !== 'cli'");
+    assert_true($guardAt !== false, "$file refuses non-CLI SAPIs");
+    assert_contains('http_response_code(403)', $src, "$file answers 403 over HTTP");
+    assert_true($guardAt !== false && $guardAt < (int)strpos($src, $firstWork),
+        "$file guard runs before any test work");
+}
+
+// .env.example names only variables the app actually reads, and says the
+// file itself is never loaded.
+$envExample = (string)file_get_contents(__DIR__ . '/../.env.example');
+assert_contains('EMMMAIL_ENCRYPTION_KEY=', $envExample,
+    '.env.example uses the real encryption-key variable');
+assert_contains('EMMMAIL_DB_PATH=', $envExample,
+    '.env.example uses the real database-path variable');
+assert_contains('does NOT load a .env file', $envExample,
+    '.env.example says the app never loads it');
+assert_contains('OUTSIDE the', $envExample,
+    '.env.example puts the database outside the document root');
+foreach (['EMMMAIL_KEY=', 'EMMMAIL_DB=', 'EMMMAIL_ATTACHMENTS', 'EMMMAIL_SYNC_INTERVAL'] as $dead) {
+    assert_not_contains($dead, $envExample, ".env.example drops the dead $dead name");
+}
 
 // ------------------------------------------------------- tls_ssl_options() -+
 group('tls_ssl_options()');
