@@ -183,12 +183,16 @@ unchanged. A `folder_state` row for a never-synced folder also reads as "known e
 
 `db_get_folder_list()` takes the TTL per call, so the split is visible in the callers:
 
-- **`folder_list_for()`** — the folder listings. Applies
-  `FOLDER_LIST_TTL_SECONDS`, re-LISTs on a miss, writes the result back. It already
-  holds a connection, so it is the only path that can act on "the list may have changed".
-- **`cached_folder_list()`** — the sidebar on the compose and settings pages, the
-  reader's Move picker, `<body data-kb-map>` and the onboarding dialog. Passes an
-  unbounded TTL and **never connects**.
+- **`folder_list_for()`** — applies `FOLDER_LIST_TTL_SECONDS`, re-LISTs on a miss,
+  writes the result back. Since the cache-first change the listings call it only when
+  nothing is cached at all; the stale-list refresh moved to `handle_sync()`, which
+  re-LISTs past the TTL **only on a connection the sync already opened** (a throttled
+  poll costs no login just to refresh chrome).
+- **`cached_folder_list()`** — every render path: the folder listings, search, the
+  sidebar on the compose and settings pages, the reader's Move picker,
+  `<body data-kb-map>`, onboarding detection (`detect_folder_map()` resolves roles from
+  it before connecting) and the onboarding dialog. Passes an unbounded TTL and **never
+  connects**.
 
 That second reader used to apply the TTL too, which was the bug: a page with no
 connection behind it turned "the cache is 16 minutes old" into "there are no folders".
@@ -196,8 +200,8 @@ The sidebar rendered a bare heading over an empty `<ul>`, and `kb_folder_map()` 
 `[]`, so `render_page()` dropped `data-kb-map` and every `g X` toasted `No such folder.`
 
 **Stale beats empty.** Chrome needs *a* folder list, not a fresh one. A folder created
-from another client appears on the next inbox visit, which is where the connection
-already is. `view_sidebar()` says `Folders are unavailable` when the list really is
+from another client appears after the next poll that actually syncs, which is where the
+connection already is. `view_sidebar()` says `Folders are unavailable` when the list really is
 empty, so a genuine miss reads as a condition rather than as a broken page.
 
 ## Never cache an empty LIST, and never cache a broken one

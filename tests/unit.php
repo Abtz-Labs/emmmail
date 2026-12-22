@@ -7150,5 +7150,63 @@ assert_contains("server_lock()['locked'] || isset(server_presets()[\$preset])", 
 assert_not_contains('smtp_connect($sc[\'server\'], $sc[\'port\'], $me,', $akSrc,
     'SMTP never authenticates as the account key');
 
+// ----------------------------------------------------- cache-first UI -----+
+group('cache-first UI: render paths answer from cache');
+
+$cfSrc = file_get_contents(__DIR__ . '/../index.php');
+$searchBody = $fnBody($cfSrc, 'handle_search');
+assert_contains("'folders'       => cached_folder_list(\$me)", $searchBody,
+    'local search renders the cached folder list, never a render-time LIST');
+assert_not_contains('folder_list_for(', $searchBody, 'no search branch re-LISTs on render');
+assert_not_contains('if ($total > 0)', $searchBody,
+    'a local miss no longer falls through to a live search unasked');
+$listingBody = $fnBody($cfSrc, 'folder_view_data');
+assert_contains('$folders = cached_folder_list($email);', $listingBody,
+    'the listing renders chrome from the cached folder list');
+assert_contains("if (\$folders === []) {\n    \$folders = folder_list_for(\$getImap, \$email);", $listingBody,
+    'only a never-cached list still LISTs on render');
+$cfSettings = $fnBody($cfSrc, 'handle_settings');
+assert_contains("\$probed = \$needsDetection || isset(\$_GET['refresh_storage']);", $cfSettings,
+    'Settings probes IMAP only for first-run detection or an explicit storage refresh');
+assert_contains('$imap = $probed ? imap_for_session(false) : null;', $cfSettings,
+    'a plain Settings render opens no connection');
+assert_contains('storage_cache_reason($probed, $hadConnection)', $cfSettings,
+    'the storage reason says whether a probe was even made');
+$cfSync = $fnBody($cfSrc, 'handle_sync');
+assert_contains('if ($conn && db_get_folder_list($me, FOLDER_LIST_TTL_SECONDS) === null)', $cfSync,
+    'the poll refreshes a stale folder list, only on a connection it already opened');
+assert_contains('cached_folder_list((string)current_user())', $fnBody($cfSrc, 'detect_folder_map'),
+    'onboarding detection answers from the cached folder list before connecting');
+
+group('cache-first UI: storage reason');
+
+if (function_exists('storage_cache_reason')) {
+    assert_eq('cached', storage_cache_reason(false, false), 'no probe: the cache estimate is the default');
+    assert_eq('unreachable', storage_cache_reason(true, false), 'a probe that could not connect says so');
+    assert_eq('unsupported', storage_cache_reason(true, true), 'a connection without QUOTA is unsupported');
+} else {
+    failTest('storage_cache_reason() exists');
+}
+$cfCardBase = ['csrf' => 'tok', 'emails_per_page' => 25, 'display_name' => '', 'cached_messages' => 0,
+    'show_remote_images' => false, 'image_whitelist' => ''];
+$cfCached = view_settings($cfCardBase + ['storage' => ['mode' => 'cache', 'reason' => 'cached',
+    'used' => 2048, 'cached' => 3]]);
+assert_contains('Estimated from the local cache.', $cfCached, 'a plain render labels the estimate');
+assert_contains('href="?page=settings&amp;refresh_storage=1"', $cfCached, 'and offers the live check');
+$cfDown = view_settings($cfCardBase + ['storage' => ['mode' => 'cache', 'reason' => 'unreachable',
+    'used' => 2048, 'cached' => 3]]);
+assert_contains('Could not reach the mail server.', $cfDown,
+    'a refresh that failed to connect is reported, not shown as the same estimate');
+
+group('cache-first UI: role resolvers over a held list');
+
+$roleFolders = array_map(fn($n) => ['name' => $n, 'attributes' => 0],
+    ['INBOX', 'Sent Items', 'Drafts', 'Junk', 'Trash', 'Archive', 'Mail/Old']);
+assert_eq('Drafts', MailImap::findDraftsFolderIn($roleFolders), 'drafts role resolves from a held list');
+assert_eq('Junk', MailImap::findJunkFolderIn($roleFolders), 'spam role resolves from a held list');
+assert_eq('Archive', MailImap::findArchiveFolderIn($roleFolders), 'archive role resolves from a held list');
+assert_eq('Mail/Old', MailImap::findArchiveFolderIn($roleFolders, ['archive' => 'Mail/Old']),
+    'a mapped folder that is listed wins over name matching');
+
 // ------------------------------------------------------------- summary ------+
 summary();
