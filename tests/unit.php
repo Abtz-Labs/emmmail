@@ -7291,7 +7291,7 @@ if (function_exists('api_token_validate_creation')) {
         'label with controls' => ['label' => "x\r\ny"],
         'no scopes' => ['scopes' => []],
         'unknown scope' => ['scopes' => ['admin']],
-        'a scope this build does not offer' => ['scopes' => ['send:invoice', 'read']],
+        'a scope this build does not offer' => ['scopes' => ['send:invoice', 'admin:all']],
         'expiry not offered' => ['expiry_days' => 7],
         'expiry forever' => ['expiry_days' => 0],
         'unknown credential source' => ['credential_source' => 'env'],
@@ -7568,10 +7568,10 @@ group('api tokens: wiring guards');
 $apiSrc = file_get_contents(__DIR__ . '/../index.php');
 assert_not_contains('EMMMAIL_API_SEND', $apiSrc,
     'the env-password design is gone: no EMMMAIL_API_SEND_* anywhere');
-assert_eq(['apiSend'], api_routes(), 'this build serves exactly one token route');
-assert_eq(['send:invoice'], api_scopes(), 'and offers exactly one scope');
-assert_contains("if (!in_array(\$_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();",
-    $apiSrc, 'token routes take no session (one route list, read by the bootstrap)');
+assert_true(in_array('apiSend', api_routes(), true), 'apiSend is a token route');
+assert_true(in_array('send:invoice', api_scopes(), true), 'send:invoice is a scope');
+assert_contains("if (!\$isWorkerCli && !in_array(\$_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();",
+    $apiSrc, 'token routes and the CLI worker take no session (one route list, read by the bootstrap)');
 assert_contains("if (!in_array(\$_GET['page'] ?? '', api_routes(), true)) {\n  csrf_page_token();", $apiSrc,
     'and mint no CSRF token');
 assert_contains("case 'apiSend':", $apiSrc, 'route wired: apiSend');
@@ -7617,7 +7617,313 @@ assert_contains('API tokens', $tokenCard, 'the card is titled API tokens');
 assert_contains('shown only once', $tokenCard, 'the shown-once warning is in the UI copy');
 assert_contains('one token per scope', $tokenCard, 'the UI recommends one token per scope');
 assert_contains('current_password', $tokenCard, 'the create form asks for the current password');
-assert_eq(7, SCHEMA_VERSION, 'schema v7 adds the api token tables');
+
+group('api tokens: sync lease');
+
+if (function_exists('db_api_sync_lease_acquire')) {
+    $acct = 'lease@example.com|imap.example.com|993';
+    assert_true(db_api_sync_lease_acquire($acct, 'worker-1', $apiTestNow, 120), 'first lease wins');
+    assert_false(db_api_sync_lease_acquire($acct, 'ui-poll', $apiTestNow + 10, 120),
+        'a second owner cannot reconcile concurrently');
+    assert_true(db_api_sync_lease_acquire($acct, 'worker-1', $apiTestNow + 20, 120),
+        'the owner can renew its lease');
+    db_api_sync_lease_release($acct, 'ui-poll');
+    assert_false(db_api_sync_lease_acquire($acct, 'ui-poll', $apiTestNow + 30, 120),
+        'a non-owner cannot release the lease');
+    db_api_sync_lease_release($acct, 'worker-1');
+    assert_true(db_api_sync_lease_acquire($acct, 'ui-poll', $apiTestNow + 40, 120),
+        'after release another owner can sync');
+    assert_true(db_api_sync_lease_acquire($acct, 'worker-2', $apiTestNow + 1000, 120),
+        'an expired lease can be taken over');
+} else {
+    failTest('db_api_sync_lease_acquire() exists');
+}
+
+group('apiSync / apiRead / apiOrganize / apiDraft: request validation');
+
+if (function_exists('api_sync_validate_payload')) {
+    assert_true(api_sync_validate_payload(null)['ok'], 'an empty sync body is fine');
+    assert_true(api_sync_validate_payload(['force' => true])['force'], 'force is read');
+    assert_false(api_sync_validate_payload(['folder' => 'INBOX'])['ok'], 'unknown sync fields are refused');
+    assert_false(api_sync_validate_payload(['force' => 'yes'])['ok'], 'force must be a boolean');
+} else {
+    failTest('api_sync_validate_payload() exists');
+}
+
+if (function_exists('api_read_params')) {
+    $readC = ['live' => false, 'folders' => ['INBOX', 'Sent']];
+    $p = api_read_params(['action' => 'list', 'folder' => 'INBOX', 'p' => '2',
+                          'per_page' => '10', 'unread' => '1'], $readC);
+    assert_true($p['ok'], 'a list request validates');
+    assert_eq(2, $p['params']['page'], 'page parsed');
+    assert_true($p['params']['unread'], 'unread filter parsed');
+    assert_false(api_read_params(['action' => 'list', 'folder' => 'Archive'], $readC)['ok'],
+        'a folder outside the token allowlist is refused');
+    assert_false(api_read_params(['action' => 'list', 'folder' => 'INBOX', 'live' => '1'], $readC)['ok'],
+        'live refresh is refused when the token does not allow it');
+    assert_true(api_read_params(['action' => 'list', 'folder' => 'INBOX', 'live' => '1'],
+        ['live' => true, 'folders' => []])['ok'], 'live refresh passes when allowed');
+    assert_false(api_read_params(['action' => 'search', 'q' => ''], $readC)['ok'],
+        'an empty search is refused');
+    assert_false(api_read_params(['action' => 'message', 'folder' => 'INBOX', 'uid' => '0'], $readC)['ok'],
+        'uid must be positive');
+    assert_false(api_read_params(['action' => 'attachment', 'folder' => 'INBOX', 'uid' => '5',
+                                  'part' => '../1'], $readC)['ok'],
+        'an attachment part must be a dotted number');
+    assert_false(api_read_params(['action' => 'delete'], $readC)['ok'], 'unknown read actions are refused');
+    assert_false(api_read_params(['action' => 'folders', 'token' => 'x'], $readC)['ok'],
+        'a token in the query string is refused, never honoured');
+} else {
+    failTest('api_read_params() exists');
+}
+
+if (function_exists('api_message_public')) {
+    $msg = ['uid' => 42, 'subject' => 'Hello', 'from' => 'A <a@example.org>',
+            'from_address' => 'a@example.org', 'to' => 'me@example.com', 'cc' => '',
+            'date' => 'Mon, 21 Dec 2026 10:00:00 +0900', 'timestamp' => 1797840000,
+            'body_text' => "Plain body\n", 'body_html' => '<p>Plain body</p><script>x</script>',
+            'unread' => true,
+            'attachments' => [['filename' => 'a.pdf', 'partNumber' => '2', 'size' => 123,
+                               'subtype' => 'pdf', 'data' => 'SECRET-BYTES']]];
+    $pub = api_message_public($msg, true);
+    assert_eq('Hello', $pub['subject'], 'subject is returned');
+    assert_eq("Plain body\n", $pub['body_text'], 'text body is returned');
+    assert_true(!isset($pub['body_html']), 'raw HTML is never returned to the assistant API');
+    assert_true($pub['has_html'], 'has_html reports an HTML part exists');
+    assert_eq('a.pdf', $pub['attachments'][0]['filename'], 'attachment metadata is returned');
+    assert_true(!isset($pub['attachments'][0]['data']), 'attachment bytes are not in the message shape');
+    $meta = api_message_public($msg, false);
+    assert_true(!isset($meta['body_text']), 'metadata shape carries no body');
+} else {
+    failTest('api_message_public() exists');
+}
+
+if (function_exists('api_organize_validate_payload')) {
+    $orgC = ['folders' => []];
+    $ok = api_organize_validate_payload(
+        ['action' => 'move', 'folder' => 'INBOX', 'uids' => [3, 1, 3], 'destination' => 'Archive'], $orgC);
+    assert_true($ok['ok'], 'a move validates');
+    assert_eq([3, 1], $ok['uids'], 'uids are deduped');
+    assert_true(api_organize_validate_payload(
+        ['action' => 'archive', 'folder' => 'INBOX', 'uids' => [1]], $orgC)['ok'], 'archive validates');
+    assert_true(api_organize_validate_payload(
+        ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => [1]], $orgC)['ok'], 'mark_read validates');
+    foreach ([
+        'delete is not an organize action' => ['action' => 'delete', 'folder' => 'INBOX', 'uids' => [1]],
+        'empty uids' => ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => []],
+        'uid zero' => ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => [0]],
+        'too many uids' => ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => range(1, 101)],
+        'move without destination' => ['action' => 'move', 'folder' => 'INBOX', 'uids' => [1]],
+        'destination on mark_read' => ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => [1],
+                                       'destination' => 'Archive'],
+        'unknown field' => ['action' => 'mark_read', 'folder' => 'INBOX', 'uids' => [1], 'expunge' => true],
+        'unsafe folder' => ['action' => 'mark_read', 'folder' => "INBOX\r\nX", 'uids' => [1]],
+    ] as $label => $payload) {
+        assert_false(api_organize_validate_payload($payload, $orgC)['ok'], "organize refused: $label");
+    }
+    assert_false(api_organize_validate_payload(
+        ['action' => 'mark_read', 'folder' => 'Sent', 'uids' => [1]], ['folders' => ['INBOX']])['ok'],
+        'a source folder outside the token allowlist is refused');
+} else {
+    failTest('api_organize_validate_payload() exists');
+}
+
+if (function_exists('api_draft_validate_payload')) {
+    $draftC = ['from' => 'me@example.com', 'from_name' => 'Me'];
+    $ok = api_draft_validate_payload(['to' => 'client@example.org', 'subject' => 'Hi',
+        'body' => "# Hello\n", 'idempotency_key' => 'draft-1'], $draftC);
+    assert_true($ok['ok'], 'a draft validates');
+    foreach ([
+        'missing idempotency key' => ['to' => 'client@example.org', 'subject' => 'Hi', 'body' => 'x'],
+        'bad recipient' => ['to' => 'not-an-email', 'subject' => 'Hi', 'body' => 'x',
+                            'idempotency_key' => 'd1'],
+        'from is not the caller\'s to set' => ['to' => 'client@example.org', 'subject' => 'Hi',
+            'body' => 'x', 'idempotency_key' => 'd1', 'from' => 'spoof@example.com'],
+        'attachments not in this scope yet' => ['to' => 'client@example.org', 'subject' => 'Hi',
+            'body' => 'x', 'idempotency_key' => 'd1', 'attachment' => ['filename' => 'a.pdf']],
+        'subject injection' => ['to' => 'client@example.org', 'subject' => "Hi\r\nBcc: v@example.net",
+            'body' => 'x', 'idempotency_key' => 'd1'],
+    ] as $label => $payload) {
+        assert_false(api_draft_validate_payload($payload, $draftC)['ok'], "draft refused: $label");
+    }
+} else {
+    failTest('api_draft_validate_payload() exists');
+}
+
+group('worker CLI: argument parsing');
+
+if (function_exists('api_worker_parse_args')) {
+    $w = api_worker_parse_args(['index.php', 'worker']);
+    assert_true($w['ok'], 'bare worker invocation parses');
+    assert_eq('EMMMAIL_API_TOKEN', $w['token_env'], 'the default token env var');
+    assert_false($w['force'], 'force defaults off');
+    $w2 = api_worker_parse_args(['index.php', 'worker', '--token-env=MY_TOKEN', '--force']);
+    assert_true($w2['ok'] && $w2['token_env'] === 'MY_TOKEN' && $w2['force'],
+        'token env name and force parse');
+    assert_true(api_worker_parse_args(['index.php', 'worker', '--token-stdin'])['token_stdin'],
+        'token from stdin parses');
+    assert_false(api_worker_parse_args(['index.php', 'worker', 'emm_0123456789abcdef_secret'])['ok'],
+        'a token in argv is refused (it would leak via ps)');
+    assert_false(api_worker_parse_args(['index.php', 'worker', '--token=abc'])['ok'],
+        'there is no --token flag');
+    assert_false(api_worker_parse_args(['index.php', 'worker', '--bogus'])['ok'],
+        'unknown flags are refused');
+    assert_false(api_worker_parse_args(['index.php', 'worker', '--token-env=1BAD-NAME'])['ok'],
+        'the env var name must be a valid name');
+} else {
+    failTest('api_worker_parse_args() exists');
+}
+
+
+group('api tokens: creation validation for the sync and assistant scopes');
+
+$apiRestBase = $apiCreateBase;
+$sync = api_token_validate_creation(array_merge($apiRestBase, [
+    'label' => 'Worker', 'scopes' => ['sync'], 'sync_allow_force' => true,
+    'include_body_key' => true,
+]), $apiCtx);
+assert_true($sync['ok'], 'a sync token validates without send constraints');
+assert_true($sync['constraints']['sync']['allow_force'], 'sync force constraint recorded');
+assert_true($sync['include_body_key'], 'body key inclusion is explicit');
+$read = api_token_validate_creation(array_merge($apiRestBase, [
+    'label' => 'Assistant read', 'scopes' => ['read', 'read:attachments'],
+    'read_live' => true, 'read_folders' => "INBOX\nSent",
+]), $apiCtx);
+assert_true($read['ok'], 'a read token validates: ' . implode('; ', $read['errors']));
+assert_eq(['INBOX', 'Sent'], $read['constraints']['read']['folders'], 'read folder allowlist recorded');
+assert_true($read['constraints']['read']['live'], 'read live constraint recorded');
+assert_false(api_token_validate_creation(array_merge($apiRestBase, [
+    'scopes' => ['read:attachments'], 'read_live' => true]), $apiCtx)['ok'],
+    'attachments without read are refused');
+assert_false(api_token_validate_creation(array_merge($apiRestBase, [
+    'scopes' => ['read', 'read:attachments'], 'read_live' => false]), $apiCtx)['ok'],
+    'attachments on a cache-only token are refused: the bytes are never cached');
+assert_true(api_token_validate_creation(array_merge($apiRestBase, [
+    'scopes' => ['read', 'organize', 'draft']]), $apiCtx)['ok'],
+    'several scopes on one token only when explicitly picked');
+
+group('api tokens: folder allowlists agree on case');
+
+if (function_exists('api_folder_allowed')) {
+    assert_eq('INBOX', api_folder_allowed('inbox', ['INBOX', 'Sent']), 'a match returns the allowlisted spelling');
+    assert_eq(null, api_folder_allowed('Archive', ['INBOX']), 'a folder off the allowlist is refused');
+    assert_eq('Anything', api_folder_allowed('Anything', []), 'an empty allowlist allows every folder');
+} else {
+    failTest('api_folder_allowed() exists');
+}
+$p = api_read_params(['action' => 'list', 'folder' => 'inbox'], ['live' => false, 'folders' => ['INBOX']]);
+assert_true($p['ok'] && $p['params']['folder'] === 'INBOX', 'read accepts any case and uses the allowlisted name');
+$o = api_organize_validate_payload(['action' => 'mark_read', 'folder' => 'inbox', 'uids' => [1]],
+    ['folders' => ['INBOX']]);
+assert_true($o['ok'] && $o['folder'] === 'INBOX', 'organize agrees with read on case');
+assert_false(api_organize_validate_payload(['action' => 'move', 'folder' => 'INBOX', 'uids' => [1],
+    'destination' => 'Elsewhere'], ['folders' => ['INBOX', 'Archive']])['ok'],
+    'a move destination off the allowlist is refused');
+$o = api_organize_validate_payload(['action' => 'move', 'folder' => 'INBOX', 'uids' => [1],
+    'destination' => 'archive'], ['folders' => ['INBOX', 'Archive']]);
+assert_true($o['ok'] && $o['destination'] === 'Archive', 'an allowlisted destination resolves to its spelling');
+$restSrc = file_get_contents(__DIR__ . '/../index.php');
+assert_contains("api_folder_allowed(\$name, \$constraints['folders'] ?? []) === null",
+    $fnBody($restSrc, 'handle_api_read'), 'the folders listing filters through the same helper');
+
+group('apiRead: folder names and the live gate');
+
+$p = api_read_params(['action' => 'list', 'folder' => 'Clients+Partners 100%'], ['live' => false, 'folders' => []]);
+assert_eq('Clients+Partners 100%', $p['params']['folder'] ?? null,
+    'the folder is the real name (decoded once by PHP), never urldecode()d again');
+assert_eq('live_not_allowed', api_read_params(['action' => 'attachment', 'folder' => 'INBOX', 'uid' => '5',
+    'part' => '2'], ['live' => false, 'folders' => []])['error'],
+    'a cache-only token cannot download attachments: the bytes are never cached');
+assert_true(api_read_params(['action' => 'attachment', 'folder' => 'INBOX', 'uid' => '5', 'part' => '2'],
+    ['live' => true, 'folders' => []])['ok'], 'a live token can');
+$htmlOnly = api_message_public(['uid' => 1, 'body_text' => '',
+    'body_html' => '<p>Hello &amp; welcome</p>', 'attachments' => []], true);
+assert_eq('Hello & welcome', $htmlOnly['body_text'],
+    'an HTML-only cached copy still yields readable text, never raw HTML');
+
+group('apiOrganize: never into Trash or Spam');
+
+if (function_exists('api_organize_destination_check')) {
+    assert_eq('destination_is_trash', api_organize_destination_check('Trash', null), 'Trash is refused');
+    assert_eq('destination_is_trash', api_organize_destination_check('INBOX.Trash', null), 'INBOX.Trash too');
+    assert_eq('destination_is_trash', api_organize_destination_check('Deleted Items', null), 'and Deleted Items');
+    assert_eq('destination_is_trash', api_organize_destination_check('Bin', ['trash' => 'Bin']),
+        'a mapped Trash with any name is refused');
+    assert_eq('destination_is_spam', api_organize_destination_check('Junk', null), 'Junk is refused');
+    assert_eq('destination_is_spam', api_organize_destination_check('[Gmail]/Spam', null), 'Gmail Spam too');
+    assert_eq('destination_is_spam', api_organize_destination_check('Filtered', ['spam' => 'Filtered']),
+        'a mapped Spam with any name is refused');
+    assert_eq(null, api_organize_destination_check('Archive', null), 'Archive is allowed');
+    assert_eq(null, api_organize_destination_check('Clients/2026', null), 'an ordinary folder is allowed');
+} else {
+    failTest('api_organize_destination_check() exists');
+}
+$orgBody = $fnBody($restSrc, 'handle_api_organize');
+$refuseAt = strpos($orgBody, 'api_organize_destination_check(');
+$connectAt = strpos($orgBody, 'api_imap_for_token(');
+$moveAt = strpos($orgBody, 'moveManyToFolder(');
+assert_true($refuseAt !== false && $connectAt !== false && $refuseAt < $connectAt,
+    'organize refuses a Trash/Spam move before connecting');
+assert_true(substr_count($orgBody, 'api_organize_destination_check(') === 2
+    && strrpos($orgBody, 'api_organize_destination_check(') < $moveAt,
+    'and checks the resolved archive destination again before any move');
+
+group('apiDraft: idempotency needs an exact header match');
+
+$draftBody = $fnBody($restSrc, 'handle_api_draft');
+assert_contains('api_folder_has_idempotency_key($imap,', $draftBody,
+    'the Drafts duplicate check confirms the stamped header');
+assert_not_contains('uidSet(', $draftBody, 'a bare TEXT hit never refuses a new draft');
+
+group('sync lease: the UI poll');
+
+if (function_exists('sync_skipped_result')) {
+    $sk = sync_skipped_result(['unseen' => 3, 'total' => 10, 'last_sync_ts' => 1700000000]);
+    assert_true($sk['ok'] && $sk['skipped'], 'a lease-skipped poll is ok and skipped');
+    assert_eq('worker-syncing', $sk['reason'], 'and says why');
+    assert_eq([3, 10, 1700000000], [$sk['unread'], $sk['total'], $sk['last_sync_ts']], 'from the cached state');
+    assert_eq(0, sync_skipped_result(null)['last_sync_ts'], 'a never-synced folder reads as never');
+} else {
+    failTest('sync_skipped_result() exists');
+}
+$pollBody = $fnBody($restSrc, 'handle_sync');
+assert_contains('db_api_sync_lease_acquire(', $pollBody,
+    'the UI poll takes the same lease, so worker and poll cannot reconcile together');
+assert_true((bool)preg_match('/\} finally \{\s*db_api_sync_lease_release\(\$me, \$leaseOwner\);/', $pollBody),
+    'the poll releases its lease in a finally, so a throw cannot block the worker');
+assert_contains("'Syncing in background'", $pollBody, 'a forced check skipped by the lease says so');
+
+group('api tokens: wiring guards for the sync and assistant routes');
+
+foreach (['apiSync', 'apiRead', 'apiOrganize', 'apiDraft'] as $route) {
+    assert_contains("case '$route':", $restSrc, "route wired: $route");
+    assert_true(in_array($route, api_routes(), true), "$route is a session-free token route");
+}
+foreach (['handle_api_sync', 'handle_api_read', 'handle_api_organize', 'handle_api_draft'] as $handler) {
+    $body = $fnBody($restSrc, $handler);
+    assert_true($body !== '', "$handler() exists");
+    assert_not_contains('require_login', $body, "$handler needs no session");
+    assert_not_contains('csrf_verify', $body, "$handler needs no CSRF token (Bearer is not ambient)");
+    assert_contains('api_route_auth(', $body, "$handler authenticates by token");
+    assert_not_contains('error_log', $body, "$handler logs nothing that could carry content or secrets");
+}
+$syncBody = $fnBody($restSrc, 'api_sync_run');
+assert_contains('sync_request(', $syncBody, 'apiSync reuses sync_request');
+assert_contains('db_api_sync_lease_acquire(', $syncBody, 'apiSync takes the sync lease');
+assert_contains('api_sync_run(', $fnBody($restSrc, 'handle_api_sync'),
+    'the HTTP sync route and the CLI worker share one sync pass');
+assert_contains('exit(api_worker_main($argv));', $restSrc, 'the CLI worker entry exists');
+assert_contains("\$isWorkerCli = PHP_SAPI === 'cli' && ((\$argv[1] ?? '') === 'worker');", $restSrc,
+    'and is CLI-only');
+
+group('schema v8: worker and assistant tables');
+
+assert_eq(8, SCHEMA_VERSION, 'schema v8 adds the body key column and the sync lease');
+$v8 = db_open();
+$tokCols = array_column($v8->query('PRAGMA table_info(api_tokens)')->fetchAll(), 'name');
+assert_true(in_array('body_key_cipher', $tokCols, true), 'api_tokens gains body_key_cipher');
+$leaseCols = array_column($v8->query('PRAGMA table_info(api_sync_leases)')->fetchAll(), 'name');
+assert_eq(['account_key', 'owner', 'expires_at'], $leaseCols, 'api_sync_leases exists');
 
 // ------------------------------------------------------------- summary ------+
 summary();

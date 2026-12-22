@@ -207,3 +207,29 @@ an invoice that never went out — and automation reads `already_sent` as succes
 `api_folder_has_idempotency_key()` fetches each candidate's header (`rawHeaderByUid()`,
 newest 50) and compares `X-Emmmail-Idempotency-Key` exactly; anything short of an exact
 match falls back to the ledger, which stays the primary guard.
+
+## The sync and assistant scopes
+
+`sync`, `read`, `read:attachments`, `organize`, `draft` join `send:invoice` in
+`api_scopes()`, and their routes join `api_routes()`. The same rules hold, plus:
+
+- **`read` is mailbox-content access**; `read:attachments` is separate because bytes are
+  the highest-value exfiltration path, and it requires live fetch at creation and at the
+  request (`api_read_params()`): attachment bytes are never cached, so a "cache only" token
+  that still downloaded attachments would make the setting a lie.
+- **Folder allowlists go through `api_folder_allowed()`** — read, the folders listing,
+  organize source and `move` destination — case-insensitive and returning the allowlisted
+  spelling. #12 had read on `strcasecmp` and organize on `in_array`, so a token allowing
+  `inbox` could list `INBOX` but not organize it.
+- **Organize never deletes, by any route.** No delete/spam/empty action, and
+  `api_organize_destination_check()` refuses a `move` into Trash (a soft delete: Trash is
+  purged, and deleting there is permanent) or Spam (trains the filter). It uses the exact
+  resolvers *and* the substring classifiers: unlike the empty-folder gate, the safe
+  mistake here is refusing a folder merely named like Trash.
+- **API folder names are decoded once.** The UI's `urlencode()`/`urldecode()` pair is for
+  its own links; `apiRead` takes the real name from `$_GET` (PHP already decoded it), as
+  `apiOrganize` takes it from JSON.
+- **The optional sealed body key** is the credential's shape and warning. Without it a
+  token cannot open cached bodies and the worker does not prefetch: a key derived from an
+  identity password would poison the body cache with rows the UI cannot open.
+- **The draft idempotency check** uses the same exact-header confirmation as send.
