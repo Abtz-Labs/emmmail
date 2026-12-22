@@ -84,7 +84,8 @@ That's the whole stack.
   row, and a reader action (Back, Reply, Forward, Unread, Move, Spam, Delete),
   a search, the server-side search offer, or Send/Save draft in the composer spins
   its own control while a progress bar runs in the top bar
-- Search across a folder (local cache first, then IMAP)
+- Search across a folder: the local cache answers first, even on a miss, and the
+  server-side full-text search is always one explicit click away
 - Contacts auto-populated from recipients, with autocomplete (arrow keys move the
   highlight, Enter picks it)
 - Per-account settings (messages per page, display name, send-as addresses,
@@ -460,7 +461,9 @@ IMAP QUOTA extension (RFC 2087): a percentage, a bar, and "used of limit". Gmail
 and many Dovecot/Cyrus servers report it. iCloud, Outlook and Yahoo do not
 advertise QUOTA; Migadu's limits are soft and shared across the account, so it
 may not report a per-mailbox figure. There is no "Get storage" or "Clean up
-space" link.
+space" link. A plain Settings render never contacts the provider (cache-first):
+it shows the cache estimate below with a "Check with your provider" link, which
+asks for the live figure and says so plainly if the server cannot be reached.
 
 When the server does not report storage, the card shows an approximate total: the
 size of the messages whose headers are already in the local cache. It covers the
@@ -509,9 +512,9 @@ no down path.
   `thread_key`, the conversation root a row groups by)
 - `message_bodies` — message **bodies**, encrypted (see below)
 - `folder_state` — per-folder sync bookkeeping (UIDVALIDITY, UIDNEXT, counts)
-- `folder_list_cache` — the folder list, so the sidebar needs no IMAP round trip.
-  The folder listings re-read it every 15 minutes; every other page renders the
-  last copy whatever its age, because they have no way to refresh it.
+- `folder_list_cache` — the folder list, so no page needs an IMAP round trip for
+  it. Every page renders the last copy whatever its age (cache-first); the
+  background sync re-reads it every 15 minutes, on a connection it already opened.
 - `folder_counts` — the sidebar counters (unseen and total per folder)
 
 Headers are cached on disk so that list views render without contacting the

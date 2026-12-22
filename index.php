@@ -3456,7 +3456,14 @@ function folder_view_data(callable $imapFactory, string $email, string $folder, 
     $cached = db_count_messages($email, $folder);
   }
 
-  $folders = folder_list_for($getImap, $email);
+  // Cache-first chrome: the folder list comes from cache however stale it
+  // is (stale beats a login handshake on every listing). The sync/poll and
+  // the worker refresh it when they already hold a connection; only a
+  // never-cached list still LISTs here, because there is nothing to show.
+  $folders = cached_folder_list($email);
+  if ($folders === []) {
+    $folders = folder_list_for($getImap, $email);
+  }
 
   // The server total, when known, is authoritative for pagination: the cache is
   // only a newest-N window and would otherwise silently truncate the folder.
@@ -4476,22 +4483,35 @@ class MailImap
 
   public function findDraftsFolder(): ?string
   {
-    return $this->findSpecialFolder(['Drafts', 'Draft', 'Kopie robocze'], 'draft');
+    return self::findDraftsFolderIn($this->getFolders(), $this->folderMap);
+  }
+
+  // The remaining role resolvers over a held folder list, like
+  // findSentFolderIn(): onboarding detection answers from the cached list
+  // instead of connecting on every page until setup completes.
+  public static function findDraftsFolderIn(array $folders, ?array $folderMap = null): ?string
+  {
+    return self::matchSpecialFolder($folders, $folderMap, ['Drafts', 'Draft', 'Kopie robocze'], 'draft');
   }
 
   public function findJunkFolder(): ?string
   {
-    return $this->findSpecialFolder(['Junk', 'Spam', 'Junk E-mail', 'Bulk Mail'], 'junk');
+    return self::findJunkFolderIn($this->getFolders(), $this->folderMap);
+  }
+
+  public static function findJunkFolderIn(array $folders, ?array $folderMap = null): ?string
+  {
+    return self::matchSpecialFolder($folders, $folderMap, ['Junk', 'Spam', 'Junk E-mail', 'Bulk Mail'], 'junk');
   }
 
   public function findArchiveFolder(): ?string
   {
-    return $this->findSpecialFolder(['Archive', 'Archived', 'Archiwum'], 'archiv');
+    return self::findArchiveFolderIn($this->getFolders(), $this->folderMap);
   }
 
-  private function findSpecialFolder(array $names, string $keyword): ?string
+  public static function findArchiveFolderIn(array $folders, ?array $folderMap = null): ?string
   {
-    return self::matchSpecialFolder($this->getFolders(), $this->folderMap, $names, $keyword);
+    return self::matchSpecialFolder($folders, $folderMap, ['Archive', 'Archived', 'Archiwum'], 'archiv');
   }
 
   // The one resolver behind every role lookup, static so the render path can
@@ -6192,6 +6212,30 @@ function detect_folder_map(?MailImap $imap = null): array
 {
   if (isset($_SESSION['detected_folder_map']) && is_array($_SESSION['detected_folder_map'])) {
     return $_SESSION['detected_folder_map'];
+  }
+  // Cache-first: when the caller holds no connection and a folder list is
+  // cached, resolve roles from it. Onboarding runs on every page until
+  // setup completes; it must not cost a login handshake per session when
+  // the cache can answer. Only a never-cached list still connects.
+  if ($imap === null) {
+    $cached = cached_folder_list((string)current_user());
+    if ($cached !== []) {
+      $map = [];
+      $detected = [
+        'sent'    => MailImap::findSentFolderIn($cached),
+        'drafts'  => MailImap::findDraftsFolderIn($cached),
+        'spam'    => MailImap::findJunkFolderIn($cached),
+        'trash'   => MailImap::findTrashFolderIn($cached),
+        'archive' => MailImap::findArchiveFolderIn($cached),
+      ];
+      foreach ($detected as $role => $folder) {
+        if ($folder !== null) {
+          $map[$role] = $folder;
+        }
+      }
+      $_SESSION['detected_folder_map'] = $map;
+      return $map;
+    }
   }
   $imap = $imap ?? imap_for_session();
   if (!$imap) {
@@ -7985,6 +8029,14 @@ function handle_sync(): void
   }
 
   counts_sweep($shared, $me, $folders, $folderMap, $folder, time(), COUNTS_SWEEP_INTERVAL_SECONDS);
+  // The render path serves the folder list from cache; refresh a stale one
+  // here, and only when the sync already opened a connection.
+  if ($conn && db_get_folder_list($me, FOLDER_LIST_TTL_SECONDS) === null) {
+    $fresh = $conn->getFolders();
+    if ($fresh) {
+      db_set_folder_list($me, $fresh);
+    }
+  }
   // urlencoded name (the sidebar's data-folder) => count, badged folders only.
   $counts = db_get_folder_counts($me);
   $badges = [];
@@ -8049,24 +8101,27 @@ function handle_search(): void
   ];
 
   if (!$onServer) {
-    // Local search over cached headers and snippets: no round trip at all.
+    // Cache-first: local search over cached headers and snippets, no round
+    // trip at all -- including on a miss. A local zero used to fall through
+    // to a live full-text search unasked; now the empty cached result is
+    // shown with its freshness and the server search is offered explicitly
+    // (server=1), exactly as it already was when local search hit. With a
+    // worker keeping the cache warm, the miss usually means "not there".
     $total = db_count_search_messages($me, $folder, $query);
-    if ($total > 0) {
-      render_inbox(array_merge($base, [
-        'emails'       => cache_rows_to_view(db_search_messages($me, $folder, $query, $page, $perPage)),
-        'total'        => $total,
-        'pages'        => (int)ceil($total / max(1, $perPage)),
-        'current_page' => $page,
-        'folders'      => folder_list_for($getImap, $me),
-        // Cached headers cannot match on body text that was never opened, so
-        // always offer the server-side full-text search as well.
-        'server_search' => true,
-      ]));
-      return;
-    }
+    render_inbox(array_merge($base, [
+      'emails'       => cache_rows_to_view(db_search_messages($me, $folder, $query, $page, $perPage)),
+      'total'        => $total,
+      'pages'        => (int)ceil($total / max(1, $perPage)),
+      'current_page' => $page,
+      'folders'      => cached_folder_list($me),
+      // Cached headers cannot match on body text that was never opened, so
+      // always offer the server-side full-text search as well.
+      'server_search' => true,
+    ]));
+    return;
   }
 
-  // Nothing locally, or the user explicitly asked the server: full-text search.
+  // The user explicitly asked the server: full-text search, labelled as such.
   $imap = $getImap();
   if (!$imap) {
     render_inbox(array_merge($base, [
@@ -8074,14 +8129,14 @@ function handle_search(): void
       'total' => 0,
       'pages' => 0,
       'current_page' => 1,
-      'folders' => [],
+      'folders' => cached_folder_list($me),
       'server_search' => false,
     ]));
     return;
   }
   $result = $imap->searchEmails($folder, $query, $page, $perPage);
   render_inbox(array_merge($base, $result, [
-    'folders'       => folder_list_for($getImap, $me),
+    'folders'       => cached_folder_list($me),
     'server_search' => false,
   ]));
 }
@@ -8137,12 +8192,13 @@ function handle_settings(): void
     redirect('?page=settings');
   }
   $folderMapJson = (string)user_setting('protected_folders', '{}');
-  // One connection for storage + folder detection. imap_for_session(false)
-  // keeps a failed probe from logging the user out of Settings; with no
-  // connection, detection is skipped and the map modal opens empty, so a
-  // read-only probe never ends the session.
-  $imap = imap_for_session(false);
+  // Cache-first: a plain Settings render opens no IMAP connection. The one
+  // exception is first-run folder detection (no saved map yet) and an
+  // explicit ?refresh_storage=1 for the provider quota. Everything else
+  // serves the cache estimate, labelled as such.
   $needsDetection = (json_decode($folderMapJson, true) ?: []) === [];
+  $probed = $needsDetection || isset($_GET['refresh_storage']);
+  $imap = $probed ? imap_for_session(false) : null;
   $detected = [];
   if ($needsDetection && $imap) {
     $detected = detect_folder_map($imap);
@@ -8154,7 +8210,7 @@ function handle_settings(): void
   }
   $storage = $quota !== null
     ? ['mode' => 'quota'] + $quota
-    : ['mode' => 'cache', 'reason' => $hadConnection ? 'unsupported' : 'unreachable']
+    : ['mode' => 'cache', 'reason' => storage_cache_reason($probed, $hadConnection)]
     + db_cached_storage($me);
   render_settings([
     'emails_per_page' => (int)user_setting('emails_per_page', DEFAULT_EMAILS_PER_PAGE),
@@ -13935,6 +13991,18 @@ function view_md_help_dialog(): string
     . '</dialog>';
 }
 
+// Why the storage card shows the cache estimate instead of a provider figure.
+// Pure. A render that never probed is the cache-first default ('cached'); a
+// probe that could not connect is 'unreachable'; a connection whose server
+// has no QUOTA is 'unsupported'.
+function storage_cache_reason(bool $probed, bool $connected): string
+{
+  if (!$probed) {
+    return 'cached';
+  }
+  return $connected ? 'unsupported' : 'unreachable';
+}
+
 function view_storage_card(array $s): string
 {
   $h = '<div class="card cache-card storage-card"><div class="cache-row"><div class="cache-info">'
@@ -13958,7 +14026,13 @@ function view_storage_card(array $s): string
     $used        = (int)($s['used'] ?? 0);
     $cached      = (int)($s['cached'] ?? 0);
     $unreachable = ($s['reason'] ?? '') === 'unreachable';
-    $cause = $unreachable ? 'Could not reach the mail server.' : 'Your provider does not report usage.';
+    // Cache-first: a plain render never probes the provider, so the common
+    // case is an estimate with an explicit refresh, not a failure.
+    $cause = $unreachable
+      ? 'Could not reach the mail server.'
+      : (($s['reason'] ?? '') === 'cached'
+        ? 'Estimated from the local cache. <a href="?page=settings&amp;refresh_storage=1">Check with your provider</a>.'
+        : 'Your provider does not report usage.');
     if ($cached <= 0) {
       $h .= '<div class="storage-headline">No message headers cached yet</div>';
       $h .= '<div class="settings-note">' . $cause . '</div>';
