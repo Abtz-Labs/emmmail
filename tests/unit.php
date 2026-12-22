@@ -505,6 +505,13 @@ $_SESSION = [
     'flash' => ['error' => 'stale'],
 ];
 $oldCsrf = csrf_page_token();
+// The CLI harness has printed output already, so PHP cannot send a new session
+// cookie and session_regenerate_id() cannot run here (in a request,
+// handle_login() calls this before any output). Close the session so the
+// clearing is tested on its own; the regeneration is guarded at source below.
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 login_session_reset();
 foreach (['undo_queue', 'forward_src', 'detected_folder_map', 'sent_compose_ids', 'flash'] as $key) {
     assert_false(isset($_SESSION[$key]), $key . ' does not survive login');
@@ -513,6 +520,10 @@ $newCsrf = csrf_page_token();
 assert_true($newCsrf !== $oldCsrf, 'a fresh CSRF token is minted at login');
 assert_true(csrf_verify($newCsrf), 'the fresh CSRF token verifies');
 assert_false(csrf_verify($oldCsrf), 'the pre-auth CSRF token no longer verifies');
+$resetSrc = file_get_contents(__DIR__ . '/../index.php');
+$resetBody = substr($resetSrc, strpos($resetSrc, 'function login_session_reset(): void'), 400);
+assert_true(strpos($resetBody, '$_SESSION = [];') < strpos($resetBody, 'session_regenerate_id(true);'),
+    'login clears the session, then regenerates its id (deleting the old one)');
 $_SESSION = $sessionBefore;
 
 // Sanitizer blocks interactive/embedded tags whose text may be reused
@@ -2339,7 +2350,7 @@ assert_contains('imap_folder_name_is_safe($dest)', $methodBody('moveManyToFolder
     'the one mover validates its destination');
 assert_contains('imap_search_query_clean($query)', $methodBody('searchEmails'),
     'searchEmails() cleans the query before building TEXT criteria');
-assert_not_contains("str_replace(['\"', '\\\\'], '', $query)", $methodBody('searchEmails'),
+assert_not_contains("str_replace(['\"', '\\\\'], '', \$query)", $methodBody('searchEmails'),
     'the old quote-only search strip is gone');
 
 group('MailImap::isExactTrashFolder()/isExactJunkFolder(): destructive gates match exactly');
@@ -3391,6 +3402,9 @@ assert_contains('name="in_reply_to_id" value="&lt;abc123@pm.me&gt;"', $threadHtm
 assert_contains('name="references" value="&lt;root@x.io&gt; &lt;abc123@pm.me&gt;"', $threadHtml,
     'the chain is carried through the form');
 // A fresh compose must not emit empty threading fields.
+$composeHtml = view_compose(['to' => 'a@b.c', 'cc' => '', 'bcc' => '', 'subject' => 'Hello',
+    'body' => '', 'forward_attachments' => [], 'csrf' => 'tok']);
+assert_contains('name="subject"', $composeHtml, 'a new message renders the composer');
 assert_not_contains('name="in_reply_to_id"', $composeHtml, 'a new message carries no In-Reply-To field');
 assert_not_contains('name="references"', $composeHtml, 'and no References field');
 
@@ -4699,6 +4713,12 @@ $dAvatar = ['folders' => [], 'current_folder' => 'INBOX', 'title' => 'Inbox', 't
         'subject' => 'hi', 'timestamp' => 1700000000, 'unread' => false, 'flagged' => false,
         'has_attachment' => false]]];
 assert_contains('class="mail-avatar av-', view_inbox($dAvatar), 'the list row renders an avatar');
+assert_contains('class="mail-avatar ' . avatar_tone('Vin <vin@pm.me>') . '">V<', view_inbox($dAvatar),
+    'a row without from_address takes its avatar from the display name, as every other view does');
+$dAvatarSent = $dAvatar + ['is_sent' => true];
+$dAvatarSent['emails'][0] = ['to' => 'Zed <zed@x.io>'] + $dAvatarSent['emails'][0];
+unset($dAvatarSent['emails'][0]['to_address']);
+assert_contains('To: Zed', view_inbox($dAvatarSent), 'and a Sent row without to_address still names the recipient');
 
 group('list_date() formats a timestamp for the list');
 

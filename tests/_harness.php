@@ -35,6 +35,28 @@ if (php_sapi_name() !== 'cli') {
 define('EMMMAIL_TESTING', true);
 require_once __DIR__ . '/../index.php';
 
+// A PHP warning, notice or deprecation during a suite is a failing test, not
+// noise on stderr: an undefined variable in an assertion makes it vacuous (it
+// compares against null and passes), and an undefined key in a view is a bug
+// the PASS lines scroll past. @-suppressed calls (the ext-imap wrappers) are
+// left alone: under @, error_reporting() drops the warning bits.
+set_error_handler(function (int $errno, string $errstr, string $errfile, int $errline): bool {
+    if (!(error_reporting() & $errno)) {
+        return false;
+    }
+    failTest('PHP ' . test_error_label($errno) . ': ' . $errstr . ' at ' . basename($errfile) . ':' . $errline);
+    return true;
+}, E_WARNING | E_NOTICE | E_USER_WARNING | E_USER_NOTICE | E_DEPRECATED | E_USER_DEPRECATED);
+
+function test_error_label(int $errno): string
+{
+    switch ($errno) {
+        case E_WARNING: case E_USER_WARNING: return 'warning';
+        case E_NOTICE: case E_USER_NOTICE: return 'notice';
+        default: return 'deprecation';
+    }
+}
+
 // ------------------------------------------------------------- counters ----+
 $GLOBALS['TEST_PASS'] = 0;   // current suite
 $GLOBALS['TEST_FAIL'] = 0;

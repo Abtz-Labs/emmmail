@@ -80,3 +80,16 @@ Some things only a real engine answers:
   pagination cursor restore. `smoke` skips without IMAP credentials, so the instant
   folder-switch click-through is unverified in a live browser too. These are tracked as
   deferred in `docs/memory.md`.
+
+## A PHP warning is a failing test
+`tests/_harness.php` installs an error handler: any warning, notice or deprecation not
+silenced with `@` is recorded as a `FAIL` with its file and line. Before it, ten warnings
+scrolled past between PASS lines, and three of them hid **vacuous assertions**: an
+undefined `$composeHtml` and a `$query` interpolated into a double-quoted needle both
+compared against null/empty and passed whatever the code did. The other kind was real: a
+list row without `from_address` (every other view reads it with `?? ''`).
+
+- Under `@`, `error_reporting()` drops the warning bits, so the ext-imap wrappers stay quiet.
+- `session_regenerate_id()` cannot run in the CLI harness once output has been printed
+  (no cookie can be sent). The `login_session_reset()` test closes the session and checks
+  the clearing; the regeneration order is a source guard.
