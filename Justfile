@@ -22,6 +22,13 @@ start *args:
             port="$arg"
         fi
     done
+    # Local only: the app itself never reads .env, so export it for the dev
+    # server here (e.g. EMMMAIL_ENCRYPTION_KEY). .env is git-ignored.
+    if [ -f .env ]; then
+        set -a
+        . ./.env
+        set +a
+    fi
     if [ -f .server.pid ] || [ "$(lsof -ti :$port | head -1)" != "" ]; then
         echo "Server already running."
         exit 0
