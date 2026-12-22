@@ -14878,8 +14878,10 @@ function view_mailbox(array $d): string
     foreach ($d['emails'] as $e) {
       $unread = !empty($e['unread']) ? 'unread' : '';
       $clip   = !empty($e['has_attachment']) ? icon('paperclip') : '';
-      $from   = !empty($d['is_sent']) ? ('To: ' . ($e['to'] ?: $e['to_address'])) : $e['from'];
-      $avatarName = !empty($d['is_sent']) ? ($e['to_address'] ?: $e['to']) : ($e['from_address'] ?: $e['from']);
+      $from   = !empty($d['is_sent']) ? ('To: ' . ($e['to'] ?: ($e['to_address'] ?? ''))) : $e['from'];
+      $avatarName = !empty($d['is_sent'])
+        ? (($e['to_address'] ?? '') ?: $e['to'])
+        : (($e['from_address'] ?? '') ?: $e['from']);
       // A conversation of more than one message gets its own reader, its count
       // chip, and the key + member uids the client reads.
       $threadCount = $threaded ? (int)($e['thread_count'] ?? 1) : 1;
