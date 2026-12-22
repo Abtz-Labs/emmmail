@@ -4169,8 +4169,8 @@ assert_contains('for="show-remote-images"', $settingsImg, 'and a label pointing 
 // Checked state round-trips.
 $settingsOn = view_settings(['csrf' => 'tok', 'emails_per_page' => 25, 'display_name' => '',
     'cached_messages' => 0, 'show_remote_images' => true, 'image_whitelist' => '']);
-assert_contains('checked', $settingsOn, 'an enabled setting renders checked');
-assert_not_contains('checked', $settingsImg, 'and a disabled one does not');
+assert_contains('show_remote_images" value="1" checked', $settingsOn, 'an enabled setting renders checked');
+assert_not_contains('show_remote_images" value="1" checked', $settingsImg, 'and a disabled one does not');
 
 $switchCss = css_inline();
 assert_contains('.settings-toggle { display:flex;', $switchCss, 'the row is a flex row');
@@ -7207,6 +7207,417 @@ assert_eq('Junk', MailImap::findJunkFolderIn($roleFolders), 'spam role resolves 
 assert_eq('Archive', MailImap::findArchiveFolderIn($roleFolders), 'archive role resolves from a held list');
 assert_eq('Mail/Old', MailImap::findArchiveFolderIn($roleFolders, ['archive' => 'Mail/Old']),
     'a mapped folder that is listed wins over name matching');
+
+// --------------------------------------- scoped API tokens: send:invoice -+
+group('api tokens: format, hashing, sealing');
+
+if (function_exists('api_token_generate') && function_exists('api_token_parse')) {
+    $gen = api_token_generate();
+    assert_true((bool)preg_match('/^[0-9a-f]{16}$/', $gen['id']), 'token id is 16 hex chars');
+    assert_true(strlen($gen['secret']) >= 40, 'token secret carries at least 240 bits');
+    assert_eq('emm_' . $gen['id'] . '_' . $gen['secret'], $gen['token'], 'token is emm_<id>_<secret>');
+    $parsed = api_token_parse($gen['token']);
+    assert_eq($gen['id'], $parsed['id'] ?? null, 'parse recovers the id for lookup');
+    assert_eq($gen['secret'], $parsed['secret'] ?? null, 'parse recovers the secret');
+    assert_eq(null, api_token_parse(''), 'empty token does not parse');
+    assert_eq(null, api_token_parse('emm_short_x'), 'short id does not parse');
+    assert_eq(null, api_token_parse('Bearer ' . $gen['token']), 'a header value is not a bare token');
+    assert_eq(null, api_token_parse($gen['token'] . ' extra'), 'trailing junk does not parse');
+    $gen2 = api_token_generate();
+    assert_true($gen2['id'] !== $gen['id'] && $gen2['secret'] !== $gen['secret'],
+        'two tokens differ in id and secret');
+} else {
+    failTest('api_token_generate()/api_token_parse() exist');
+}
+
+if (function_exists('api_token_seal') && function_exists('api_token_open')
+    && function_exists('api_token_secret_hash')) {
+    $gen = api_token_generate();
+    $payload = ['username' => 'billing_identity@example.com', 'password' => 'placeholder-password',
+                'account_key' => 'me@example.com|imap.example.com|993'];
+    $sealed = api_token_seal($gen['secret'], $gen['id'], $payload);
+    assert_true(is_string($sealed) && $sealed !== '', 'sealing produces ciphertext');
+    assert_not_contains('placeholder-password', (string)$sealed, 'ciphertext carries no plaintext password');
+    assert_eq($payload, api_token_open($gen['secret'], $gen['id'], $sealed),
+        'the right token opens its credential');
+    $other = api_token_generate();
+    assert_eq(null, api_token_open($other['secret'], $gen['id'], $sealed),
+        'a wrong secret cannot open the credential');
+    assert_eq(null, api_token_open($gen['secret'], $other['id'], $sealed),
+        'the key is bound to the token id, so rows cannot be swapped');
+    $tampered = $sealed;
+    $tampered[10] = $tampered[10] === 'A' ? 'B' : 'A';
+    assert_eq(null, api_token_open($gen['secret'], $gen['id'], $tampered),
+        'tampered ciphertext does not open');
+    assert_eq(hash('sha256', $gen['secret']), api_token_secret_hash($gen['secret']),
+        'the stored lookup hash is sha256 of the secret');
+    assert_true(api_token_derive_key($gen['secret'], $gen['id'])
+        !== api_token_secret_hash($gen['secret']),
+        'the encryption key is not the stored lookup hash (a DB leak alone decrypts nothing)');
+} else {
+    failTest('api_token_seal()/api_token_open()/api_token_secret_hash() exist');
+}
+
+group('api tokens: creation validation');
+
+$apiCtx = [
+    'account_email' => 'me@example.com',
+    'identities' => ['me@example.com', 'billing@example.com'],
+    'now' => 2000000000,
+];
+$apiCreateBase = [
+    'label' => 'Invoice sender',
+    'scopes' => ['send:invoice'],
+    'expiry_days' => 90,
+    'credential_source' => 'identity',
+    'identity_username' => 'billing_identity@example.com',
+    'send_from' => 'billing@example.com',
+    'send_to_allowlist' => "Client@Example.org\nsecond@example.org",
+    'send_daily_limit' => 5,
+    'send_max_attachment_mb' => 5,
+];
+if (function_exists('api_token_validate_creation')) {
+    $v = api_token_validate_creation($apiCreateBase, $apiCtx);
+    assert_true($v['ok'], 'a well-formed send token validates: ' . implode('; ', $v['errors'] ?? []));
+    assert_eq(['send:invoice'], $v['scopes'], 'scopes survive validation');
+    assert_eq(2000000000 + 90 * 86400, $v['expires_at'], 'expiry is now plus the chosen days');
+    assert_eq('billing@example.com', $v['constraints']['send']['from'], 'send From is fixed in constraints');
+    assert_eq(['Client@Example.org', 'second@example.org'], $v['constraints']['send']['allowlist'],
+        'allowlist keeps the configured spelling');
+    assert_eq(5 * 1024 * 1024, $v['constraints']['send']['max_attachment_bytes'], 'attachment cap in bytes');
+
+    $cases = [
+        'empty label' => ['label' => '  '],
+        'label with controls' => ['label' => "x\r\ny"],
+        'no scopes' => ['scopes' => []],
+        'unknown scope' => ['scopes' => ['admin']],
+        'a scope this build does not offer' => ['scopes' => ['send:invoice', 'read']],
+        'expiry not offered' => ['expiry_days' => 7],
+        'expiry forever' => ['expiry_days' => 0],
+        'unknown credential source' => ['credential_source' => 'env'],
+        'identity without username' => ['identity_username' => ''],
+        'identity username with controls' => ['identity_username' => "a\r\nb@example.com"],
+        'send from not an identity' => ['send_from' => 'spoof@example.com'],
+        'send allowlist empty' => ['send_to_allowlist' => ''],
+        'send allowlist bad address' => ['send_to_allowlist' => 'ok@example.org, not-an-email'],
+        'send daily limit zero' => ['send_daily_limit' => 0],
+        'send daily limit huge' => ['send_daily_limit' => 10000],
+        'send attachment cap huge' => ['send_max_attachment_mb' => 1024],
+    ];
+    foreach ($cases as $label => $override) {
+        $r = api_token_validate_creation(array_merge($apiCreateBase, $override), $apiCtx);
+        assert_false($r['ok'], "creation refused: $label");
+    }
+
+} else {
+    failTest('api_token_validate_creation() exists');
+}
+
+group('api tokens: storage, auth, scope, expiry, revoke');
+
+$apiTestNow = 2000000000;
+$apiMakeToken = function (array $scopes, array $constraints, int $expiresAt) use ($apiTestNow) {
+    $gen = api_token_generate();
+    $row = [
+        'id' => $gen['id'],
+        'secret_hash' => api_token_secret_hash($gen['secret']),
+        'account_key' => 'me@example.com|imap.example.com|993',
+        'account_email' => 'me@example.com',
+        'label' => 'Test token',
+        'scopes' => $scopes,
+        'constraints' => $constraints,
+        'mail_username' => 'billing_identity@example.com',
+        'mail_config' => [
+            'imap' => ['server' => 'imap.example.com', 'port' => 993, 'enc' => 'ssl'],
+            'smtp' => ['server' => 'smtp.example.com', 'port' => 465, 'enc' => 'ssl'],
+        ],
+        'credential_cipher' => api_token_seal($gen['secret'], $gen['id'], [
+            'username' => 'billing_identity@example.com',
+            'password' => 'placeholder-password',
+            'account_key' => 'me@example.com|imap.example.com|993',
+        ]),
+        'created_at' => $apiTestNow,
+        'expires_at' => $expiresAt,
+    ];
+    db_api_token_create($row);
+    return [$gen, $row];
+};
+if (function_exists('db_api_token_create') && function_exists('api_token_authenticate')) {
+    [$sendGen] = $apiMakeToken(['send:invoice'],
+        ['send' => ['from' => 'billing@example.com', 'from_name' => '',
+                    'allowlist' => ['client@example.org'], 'daily_limit' => 5,
+                    'max_attachment_bytes' => 5242880, 'sent_folder' => '']],
+        $apiTestNow + 86400);
+    $auth = api_token_authenticate('Bearer ' . $sendGen['token'], 'send:invoice', $apiTestNow + 10);
+    assert_true($auth['ok'], 'a valid send token authenticates for send');
+    assert_eq('placeholder-password', $auth['credential']['password'] ?? null,
+        'the credential is decrypted in memory from the token');
+    assert_eq('me@example.com|imap.example.com|993', $auth['token']['account_key'] ?? null,
+        'the token carries its bound account key');
+    assert_eq('imap.example.com', $auth['token']['mail_config']['imap']['server'] ?? null,
+        'the token carries the session mail config snapshot');
+
+    $denied = api_token_authenticate('Bearer ' . $sendGen['token'], 'read', $apiTestNow + 20);
+    assert_false($denied['ok'], 'a send token cannot read');
+    assert_eq(403, $denied['status'], 'wrong scope is 403 after the token validates');
+    assert_eq('scope_denied', $denied['error'], 'wrong scope error code');
+    $deniedSync = api_token_authenticate('Bearer ' . $sendGen['token'], 'sync', $apiTestNow + 20);
+    assert_eq(403, $deniedSync['status'], 'a send token cannot sync');
+
+    [$readGen] = $apiMakeToken(['read'], ['read' => ['live' => false, 'folders' => []]],
+        $apiTestNow + 86400);
+    assert_eq(403, api_token_authenticate('Bearer ' . $readGen['token'], 'send:invoice', $apiTestNow + 20)['status'],
+        'a read token cannot send');
+    assert_true(api_token_authenticate('bearer ' . $readGen['token'], 'read', $apiTestNow + 20)['ok'],
+        'the Bearer scheme is case-insensitive');
+
+    $wrong = api_token_generate();
+    $wrongToken = 'emm_' . $sendGen['id'] . '_' . $wrong['secret'];
+    $bad = api_token_authenticate('Bearer ' . $wrongToken, 'send:invoice', $apiTestNow + 30);
+    assert_false($bad['ok'], 'a wrong secret fails');
+    assert_eq(401, $bad['status'], 'a wrong secret is a generic 401');
+    assert_eq(401, api_token_authenticate('', 'read', $apiTestNow + 30)['status'], 'no header is 401');
+    assert_eq(401, api_token_authenticate('Basic abc', 'read', $apiTestNow + 30)['status'],
+        'a non-Bearer header is 401');
+    assert_eq(401, api_token_authenticate('Bearer emm_0000000000000000_' . $wrong['secret'], 'read', $apiTestNow + 30)['status'],
+        'an unknown id is the same generic 401');
+
+    [$expiredGen] = $apiMakeToken(['read'], [], $apiTestNow - 1);
+    assert_eq(401, api_token_authenticate('Bearer ' . $expiredGen['token'], 'read', $apiTestNow)['status'],
+        'an expired token is refused');
+
+    [$revokeGen] = $apiMakeToken(['read'], [], $apiTestNow + 86400);
+    assert_true(db_api_token_revoke($revokeGen['id'], 'me@example.com|imap.example.com|993', $apiTestNow + 40),
+        'the owner can revoke');
+    assert_eq(401, api_token_authenticate('Bearer ' . $revokeGen['token'], 'read', $apiTestNow + 50)['status'],
+        'a revoked token is refused');
+    assert_false(db_api_token_revoke($sendGen['id'], 'other@example.com|imap.example.com|993', $apiTestNow + 40),
+        'another account cannot revoke this token (IDOR guard)');
+
+    $listed = db_api_tokens_for_account('me@example.com|imap.example.com|993');
+    assert_true(count($listed) >= 4, 'tokens list for the account');
+    $listedJson = (string)json_encode($listed);
+    assert_not_contains('placeholder-password', $listedJson, 'the list never carries the credential');
+    assert_not_contains($sendGen['secret'], $listedJson, 'the list never carries a secret');
+    assert_not_contains('credential_cipher', $listedJson, 'the list never carries ciphertext');
+    assert_not_contains('secret_hash', $listedJson, 'the list never carries the secret hash');
+
+    // Audit: token id + action + result only, never content.
+    $pdo = db_open();
+    $cols = array_column($pdo->query('PRAGMA table_info(api_audit_log)')->fetchAll(), 'name');
+    assert_eq(['id', 'token_id', 'account_key', 'action', 'result', 'created_at'], $cols,
+        'the audit table has no column that could hold content, subjects or recipients');
+    $auditCount = (int)$pdo->query('SELECT COUNT(*) AS c FROM api_audit_log')->fetch()['c'];
+    assert_true($auditCount >= 5, 'auth outcomes are audited');
+} else {
+    failTest('db_api_token_create()/api_token_authenticate() exist');
+}
+
+group('apiSend: payload validation on token constraints');
+
+$apiPdf = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
+$apiPayload = [
+    'to' => 'client@example.org',
+    'subject' => 'Invoice 261221#1',
+    'body' => "Hello,\n\nInvoice attached.",
+    'idempotency_key' => '261221#1',
+    'attachment' => ['filename' => '261221#1 - Client Invoice.pdf',
+                     'content_base64' => base64_encode($apiPdf)],
+];
+$apiSendConstraints = ['from' => 'billing@example.com', 'from_name' => 'Example Billing',
+    'allowlist' => ['Client@Example.org', 'second@example.org'], 'daily_limit' => 5,
+    'max_attachment_bytes' => 5 * 1024 * 1024, 'sent_folder' => ''];
+if (function_exists('api_send_validate_payload')) {
+    $v = api_send_validate_payload($apiPayload, $apiSendConstraints);
+    assert_true($v['ok'], 'a well-formed payload validates');
+    assert_eq('Client@Example.org', $v['to'], 'to resolves to the allowlist spelling, case-insensitively');
+    assert_eq($apiPdf, $v['attachment']['data'], 'attachment bytes round-trip');
+
+    $noTo = $apiPayload;
+    unset($noTo['to']);
+    assert_false(api_send_validate_payload($noTo, $apiSendConstraints)['ok'],
+        'to is required when the allowlist names more than one recipient');
+    $single = $apiSendConstraints;
+    $single['allowlist'] = ['only@example.org'];
+    assert_eq('only@example.org', api_send_validate_payload($noTo, $single)['to'],
+        'to may be omitted with a single-entry allowlist');
+
+    $cases = [
+        'recipient off the allowlist' => [['to' => 'victim@example.net'], 'recipient_not_allowed', 403],
+        'cc is not in scope' => [['cc' => 'second@example.org'], 'invalid_payload', 400],
+        'from is not the caller\'s to set' => [['from' => 'spoof@example.com'], 'invalid_payload', 400],
+        'unknown field' => [['reply_to' => 'x@example.com'], 'invalid_payload', 400],
+        'subject header injection' => [['subject' => "Invoice\r\nBcc: victim@example.net"], 'invalid_payload', 400],
+        'empty body' => [['body' => ''], 'invalid_payload', 400],
+        'idempotency key header injection' => [['idempotency_key' => "261221\r\nX-Evil: 1"], 'invalid_payload', 400],
+        'non-pdf filename' => [['attachment' => ['filename' => 'invoice.exe',
+            'content_base64' => base64_encode($apiPdf)]], 'invalid_attachment', 400],
+        'pdf magic missing' => [['attachment' => ['filename' => 'invoice.pdf',
+            'content_base64' => base64_encode("MZ\x90\x00 not a pdf %%EOF")]], 'invalid_attachment', 400],
+    ];
+    foreach ($cases as $label => [$override, $error, $status]) {
+        $r = api_send_validate_payload(array_merge($apiPayload, $override), $apiSendConstraints);
+        assert_false($r['ok'], "refused: $label");
+        assert_eq($error, $r['error'], "error code: $label");
+        assert_eq($status, $r['status'], "http status: $label");
+    }
+    $smallCap = $apiSendConstraints;
+    $smallCap['max_attachment_bytes'] = 16;
+    assert_eq('attachment_too_large', api_send_validate_payload($apiPayload, $smallCap)['error'],
+        'an attachment over the token cap is refused');
+} else {
+    failTest('api_send_validate_payload() exists');
+}
+
+group('apiSend: idempotency ledger is account-scoped');
+
+if (function_exists('db_api_send_claim') && function_exists('db_api_send_finish')) {
+    $t0 = 2000000000;
+    $acctA = 'a@example.com|imap.example.com|993';
+    $acctB = 'b@example.com|imap.example.com|993';
+    assert_eq('claim', db_api_send_claim($acctA, '261221#1', 'client@example.org', 'tok-a', $t0)['decision'],
+        'first claim wins');
+    assert_eq('in_progress', db_api_send_claim($acctA, '261221#1', 'client@example.org', 'tok-a', $t0 + 10)['decision'],
+        'a concurrent second claim is refused');
+    assert_eq('claim', db_api_send_claim($acctB, '261221#1', 'client@example.org', 'tok-b', $t0 + 10)['decision'],
+        'the same key under another account is independent');
+    db_api_send_finish($acctA, '261221#1', 'failed', '', false, $t0 + 20);
+    assert_eq('retry', db_api_send_claim($acctA, '261221#1', 'client@example.org', 'tok-a', $t0 + 30)['decision'],
+        'after a provable failure the key can be claimed again');
+    db_api_send_finish($acctA, '261221#1', 'sent', '<msg-1@example.com>', true, $t0 + 40);
+    assert_eq('already_sent', db_api_send_claim($acctA, '261221#1', 'client@example.org', 'tok-a', $t0 + 50)['decision'],
+        'after success the key is spent');
+    assert_eq('<msg-1@example.com>', db_api_send_get($acctA, '261221#1')['message_id'],
+        'the sent Message-ID is recorded');
+    db_api_send_claim($acctA, '270120#1', 'client@example.org', 'tok-a', $t0);
+    db_api_send_finish($acctA, '270120#1', 'unknown', '', false, $t0 + 5);
+    assert_eq('outcome_unknown', db_api_send_claim($acctA, '270120#1', 'client@example.org', 'tok-a', $t0 + 99999)['decision'],
+        'an unknown outcome never becomes retryable with time');
+    assert_eq('claim', api_send_state_decision(null, $t0), 'no row means claim it');
+    assert_eq('outcome_unknown', api_send_state_decision(['state' => 'claimed', 'updated_at' => $t0 - 3600], $t0),
+        'a stale claim is ambiguous and burns the key');
+} else {
+    failTest('db_api_send_claim()/db_api_send_finish() exist');
+}
+
+if (function_exists('db_api_attempt_record') && function_exists('db_api_attempt_count')) {
+    $t0 = 2000000000;
+    for ($i = 0; $i < 5; $i++) {
+        db_api_attempt_record('203.0.113.9', 'auth', false, $t0 + $i);
+    }
+    assert_eq(5, db_api_attempt_count('203.0.113.9', 'auth', false, 900, $t0 + 60),
+        'auth failures count per IP inside the window');
+    db_api_attempt_record('203.0.113.9', 'send', true, $t0, 'tok-a');
+    db_api_attempt_record('198.51.100.4', 'send', true, $t0, 'tok-a');
+    db_api_attempt_record('198.51.100.4', 'send', true, $t0, 'tok-b');
+    assert_eq(2, db_api_attempt_count(null, 'send', null, 86400, $t0 + 60, 'tok-a'),
+        'the daily send cap counts per token, not globally');
+} else {
+    failTest('db_api_attempt_record()/db_api_attempt_count() exist');
+}
+
+
+group('apiSend: the Sent duplicate check needs an exact header match');
+
+if (function_exists('raw_header_values')) {
+    $head = "From: a@example.com\r\nX-Emmmail-Idempotency-Key: 261221#1\r\nSubject: x\r\n"
+        . "x-emmmail-idempotency-key:\r\n  folded#2\r\n";
+    assert_eq(['261221#1', 'folded#2'], raw_header_values($head, 'X-Emmmail-Idempotency-Key'),
+        'header values are read case-insensitively, folding undone');
+    assert_eq([], raw_header_values("Subject: X-Emmmail-Idempotency-Key: 261221#1\r\n",
+        'X-Emmmail-Idempotency-Key'), 'a header name inside another value does not count');
+} else {
+    failTest('raw_header_values() exists');
+}
+
+// TEXT is a substring search over headers and body: the stub returns every
+// candidate the server would, and the helper must confirm each one.
+class IdemStubImap extends MailImap
+{
+    public $heads = [];
+    public $search = [];
+    public function __construct() {}
+    public function uidSet(string $criteria): ?array { return $this->search; }
+    public function rawHeaderByUid(int $uid): ?string { return $this->heads[$uid] ?? null; }
+}
+if (function_exists('api_folder_has_idempotency_key')) {
+    $idem = new IdemStubImap();
+    $idem->search = [10, 11];
+    $idem->heads = [
+        10 => "Subject: Invoice\r\nX-Emmmail-Idempotency-Key: 261221#10\r\n",
+        11 => "Subject: re: invoice 261221#1\r\n",
+    ];
+    assert_false(api_folder_has_idempotency_key($idem, '261221#1'),
+        'key 261221#1 is not found in a message stamped 261221#10 or one that only mentions it');
+    $idem->search = [10, 11, 12];
+    $idem->heads[12] = "Subject: Invoice\r\nX-Emmmail-Idempotency-Key: 261221#1\r\n";
+    assert_true(api_folder_has_idempotency_key($idem, '261221#1'), 'an exact stamped key is found');
+    $idem->search = [12];
+    $idem->heads = [];
+    assert_false(api_folder_has_idempotency_key($idem, '261221#1'),
+        'a candidate whose header cannot be read is not proof');
+    $idem->search = null;
+    assert_false(api_folder_has_idempotency_key($idem, '261221#1'),
+        'a failed or empty search is not proof either (the ledger stays primary)');
+} else {
+    failTest('api_folder_has_idempotency_key() exists');
+}
+
+group('api tokens: wiring guards');
+
+$apiSrc = file_get_contents(__DIR__ . '/../index.php');
+assert_not_contains('EMMMAIL_API_SEND', $apiSrc,
+    'the env-password design is gone: no EMMMAIL_API_SEND_* anywhere');
+assert_eq(['apiSend'], api_routes(), 'this build serves exactly one token route');
+assert_eq(['send:invoice'], api_scopes(), 'and offers exactly one scope');
+assert_contains("if (!in_array(\$_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();",
+    $apiSrc, 'token routes take no session (one route list, read by the bootstrap)');
+assert_contains("if (!in_array(\$_GET['page'] ?? '', api_routes(), true)) {\n  csrf_page_token();", $apiSrc,
+    'and mint no CSRF token');
+assert_contains("case 'apiSend':", $apiSrc, 'route wired: apiSend');
+$sendBody = $fnBody($apiSrc, 'handle_api_send');
+assert_not_contains('require_login', $sendBody, 'apiSend needs no session');
+assert_not_contains('csrf_verify', $sendBody, 'apiSend needs no CSRF token (Bearer is not ambient)');
+assert_contains('api_route_auth(', $sendBody, 'apiSend authenticates by token');
+assert_not_contains('error_log', $sendBody, 'apiSend logs nothing that could carry content or secrets');
+assert_contains('db_api_send_claim(', $sendBody, 'the idempotency key is claimed before sending');
+$claimAt = strpos($sendBody, 'db_api_send_claim(');
+$smtpAt = strpos($sendBody, 'smtp_send(');
+assert_true($claimAt !== false && $smtpAt !== false && $claimAt < $smtpAt,
+    'the claim happens before SMTP, so a crash cannot double-send silently');
+assert_contains('api_folder_has_idempotency_key($imap,', $sendBody,
+    'the Sent duplicate check confirms the stamped header');
+assert_not_contains('uidSet(', $sendBody, 'a bare TEXT hit is never treated as proof');
+assert_contains('api_token_authenticate(', $fnBody($apiSrc, 'api_route_auth'),
+    'the shared route gate authenticates by token');
+$deriveBody = $fnBody($apiSrc, 'api_token_derive_key');
+assert_contains('sodium_crypto_generichash(', $deriveBody,
+    'the seal key is keyed BLAKE2b: the secret is random, a password KDF adds only cost');
+assert_not_contains('sodium_crypto_pwhash', $deriveBody, 'no Argon2id per request');
+$gk = api_token_generate();
+assert_eq(SODIUM_CRYPTO_SECRETBOX_KEYBYTES, strlen(api_token_derive_key($gk['secret'], $gk['id'])),
+    'the derived key is a secretbox key');
+assert_eq(api_token_derive_key($gk['secret'], $gk['id']), api_token_derive_key($gk['secret'], $gk['id']),
+    'derivation is deterministic');
+$jsonBody = $fnBody($apiSrc, 'api_json_out');
+assert_eq(1, substr_count($jsonBody, 'json_encode('), 'the API response is encoded once');
+assert_not_contains('json_decode(', $jsonBody, 'with no decode round trip (a copy per pass)');
+assert_contains('Cache-Control: no-store', $jsonBody, 'and is never stored');
+$settingsBody = $fnBody($apiSrc, 'handle_settings');
+assert_contains('create_api_token', $settingsBody, 'token creation branches in Settings POST');
+assert_true(strpos($settingsBody, 'create_api_token') < strpos($settingsBody, "db_set_setting(\$me, 'emails_per_page'"),
+    'the token branch runs before the monolithic settings save');
+assert_true(strpos($settingsBody, 'csrf_verify(') < strpos($settingsBody, 'create_api_token'),
+    'and after the CSRF check');
+assert_contains('current_password', $settingsBody, 'token creation requires password re-auth');
+assert_contains('hash_equals', $settingsBody, 're-auth compares in constant time');
+assert_contains('. view_api_tokens_card($d)', $apiSrc, 'Settings shows the API tokens card');
+$tokenCard = $fnBody($apiSrc, 'view_api_tokens_card');
+assert_contains('API tokens', $tokenCard, 'the card is titled API tokens');
+assert_contains('shown only once', $tokenCard, 'the shown-once warning is in the UI copy');
+assert_contains('one token per scope', $tokenCard, 'the UI recommends one token per scope');
+assert_contains('current_password', $tokenCard, 'the create form asks for the current password');
+assert_eq(7, SCHEMA_VERSION, 'schema v7 adds the api token tables');
 
 // ------------------------------------------------------------- summary ------+
 summary();
