@@ -1581,6 +1581,209 @@ async function main() {
     ok('S26 a second send while Send is busy is refused', evDup.defaultPrevented);
   }
 
+  // S26c — Create token. The password is asked for in a modal only after the
+  // click; the modal's confirm button then reports the wait and refuses a
+  // second submit, and pageshow (Back) puts it back.
+  {
+    const doc = makeDoc(); buildMeta(doc);
+    const win = makeWin();
+    const form = doc.createElement('form');
+    form.className = 'api-token-form';
+    const mkBtn = (cls, iconName) => {
+      const b = doc.createElement('button');
+      b.className = cls;
+      const svg = doc.createElement('svg');
+      const use = doc.createElement('use');
+      use.setAttribute('href', '#tabler-' + iconName);
+      svg.appendChild(use); b.appendChild(svg); b._use = use;
+      return b;
+    };
+    const create = mkBtn('btn btn-primary api-token-create', 'plus');
+    form.appendChild(create);
+    const dlg = doc.createElement('dialog');
+    dlg.className = 'modal api-token-dialog';
+    dlg.showModal = function() { this.setAttribute('open', ''); };
+    dlg.close = function() { this.removeAttribute('open'); };
+    const pw = doc.createElement('input');
+    pw.className = 'api-token-password';
+    pw.focus = function() { this._focused = true; };
+    dlg.appendChild(pw);
+    const cancel = mkBtn('btn-cancel', 'x');
+    const confirm = mkBtn('btn-confirm-primary', 'plus');
+    dlg.appendChild(cancel); dlg.appendChild(confirm);
+    form.appendChild(dlg);
+    doc.add(form);
+    const bar = doc.createElement('div'); bar.className = 'nav-progress'; doc.add(bar);
+    boot(doc, win, () => ({ ok: true, json: () => Promise.resolve({ ok: true }) }), []);
+
+    const ev1 = form.dispatch('submit', null, { submitter: create });
+    ok('S26c Create token does not post yet', ev1.defaultPrevented);
+    ok('S26c it opens the password modal', dlg.hasAttribute('open'));
+    ok('S26c the password becomes required only now', pw.hasAttribute('required'));
+    ok('S26c and takes the focus', pw._focused === true);
+    ok('S26c Create token itself does not spin', !create.classList.contains('busy'));
+
+    cancel.dispatch('click');
+    ok('S26c Cancel closes the modal', !dlg.hasAttribute('open'));
+    ok('S26c and the password is no longer required', !pw.hasAttribute('required'));
+
+    form.dispatch('submit', null, { submitter: create });
+    const ev2 = form.dispatch('submit', null, { submitter: confirm });
+    ok('S26c confirming posts the form', !ev2.defaultPrevented);
+    ok('S26c the confirm button spins', confirm.classList.contains('busy'));
+    eq('S26c with the spinner icon', confirm._use.getAttribute('href'), '#tabler-progress');
+    ok('S26c the bar runs', bar.classList.contains('loading'));
+    const ev3 = form.dispatch('submit', null, { submitter: confirm });
+    ok('S26c a second confirm while busy is refused', ev3.defaultPrevented);
+
+    win.dispatch('pageshow');
+    ok('S26c pageshow clears the spinner', !confirm.classList.contains('busy'));
+  }
+
+  // S26d — every read:* scope needs read: ticking one ticks read, and
+  // unticking read unticks them, so the form can never post a refused combo.
+  {
+    const doc = makeDoc(); buildMeta(doc);
+    const win = makeWin();
+    const form = doc.createElement('form');
+    form.className = 'api-token-form';
+    const mk = (value) => {
+      const cb = doc.createElement('input');
+      cb.setAttribute('type', 'checkbox');
+      cb.setAttribute('name', 'token_scopes[]');
+      cb.setAttribute('value', value);
+      cb.className = 'api-scope';
+      cb.value = value;
+      cb.checked = false;
+      form.appendChild(cb);
+      return cb;
+    };
+    const read = mk('read'), org = mk('read:organize'), att = mk('read:attachments'), sync = mk('sync');
+    doc.add(form);
+    boot(doc, win, () => ({ ok: true, json: () => Promise.resolve({ ok: true }) }), []);
+
+    org.checked = true; org.dispatch('change');
+    ok('S26d ticking read:organize ticks read', read.checked);
+    att.checked = true; att.dispatch('change');
+    ok('S26d read:attachments keeps read on', read.checked);
+    read.checked = false; read.dispatch('change');
+    ok('S26d unticking read unticks read:organize', !org.checked);
+    ok('S26d and read:attachments', !att.checked);
+    sync.checked = true; sync.dispatch('change');
+    ok('S26d other scopes leave read alone', !read.checked);
+  }
+
+  // S26e — the create panel. Add new token opens it (and hides itself), and
+  // Cancel folds it away again.
+  {
+    const doc = makeDoc(); buildMeta(doc);
+    const win = makeWin();
+    const addRow = doc.createElement('div'); addRow.className = 'api-token-add-row';
+    const add = doc.createElement('button'); add.className = 'btn btn-pill api-token-add';
+    addRow.appendChild(add); doc.add(addRow);
+    const panel = doc.createElement('div'); panel.className = 'api-token-panel hidden';
+    const label = doc.createElement('input'); label.setAttribute('name', 'token_label');
+    panel.appendChild(label);
+    const cancel = doc.createElement('button'); cancel.className = 'btn api-token-cancel';
+    panel.appendChild(cancel);
+    doc.add(panel);
+    boot(doc, win, () => ({ ok: true, json: () => Promise.resolve({ ok: true }) }), []);
+
+    add.dispatch('click');
+    ok('S26e Add new token opens the panel', !panel.classList.contains('hidden'));
+    ok('S26e and hides its own row', addRow.classList.contains('hidden'));
+    ok('S26e and puts the caret in Label', label._focused === true);
+    cancel.dispatch('click');
+    ok('S26e Cancel folds the panel', panel.classList.contains('hidden'));
+    ok('S26e and brings Add new token back', !addRow.classList.contains('hidden'));
+  }
+
+  // S26f — the new-token modal opens on its own, and Copy puts the token on
+  // the clipboard, saying so on the button (a toast would sit under the modal).
+  for (const withClipboard of [true, false]) {
+    const doc = makeDoc(); buildMeta(doc);
+    const win = makeWin();
+    const written = [];
+    if (withClipboard) {
+      win.navigator = { clipboard: { writeText(t) { written.push(t); return Promise.resolve(); } } };
+    }
+    const dlg = doc.createElement('dialog'); dlg.className = 'modal api-token-new-dialog';
+    dlg.showModal = function() { this.setAttribute('open', ''); };
+    dlg.close = function() { this.removeAttribute('open'); };
+    const value = doc.createElement('code'); value.className = 'api-token-value'; value.textContent = 'emm_abc_def';
+    const note = doc.createElement('p'); note.className = 'api-token-copy-note';
+    const done = doc.createElement('button'); done.className = 'btn-cancel api-token-done';
+    const copy = doc.createElement('button'); copy.className = 'btn-confirm-primary api-token-copy';
+    const lbl = doc.createElement('span'); lbl.className = 'btn-label'; lbl.textContent = 'Copy';
+    copy.appendChild(lbl);
+    [value, note, done, copy].forEach(el => dlg.appendChild(el));
+    doc.add(dlg);
+    boot(doc, win, () => ({ ok: true, json: () => Promise.resolve({ ok: true }) }), []);
+
+    const tag = withClipboard ? 'S26f' : 'S26f no clipboard:';
+    ok(tag + ' the modal opens by itself', dlg.hasAttribute('open'));
+    copy.dispatch('click');
+    await settle();
+    if (withClipboard) {
+      eq('S26f Copy writes the token', written[0], 'emm_abc_def');
+      eq('S26f and the button says it worked', lbl.textContent, 'Copied');
+    } else {
+      eq(tag + ' the button is unchanged', lbl.textContent, 'Copy');
+      ok(tag + ' and the note says to copy by hand', /by hand/.test(note.textContent));
+    }
+    done.dispatch('click');
+    ok(tag + ' Done closes it', !dlg.hasAttribute('open'));
+  }
+
+  // S26g — Revoke and Delete on a token row ask first, in the shared confirm
+  // modal, and only the confirm posts (with the CSRF token).
+  {
+    const doc = makeDoc(); buildMeta(doc);
+    const win = makeWin();
+    const parts = buildDialog(doc, 'delete-dialog');
+    const mkTok = (cls, id) => {
+      const b = doc.createElement('button');
+      b.className = 'btn btn-pill btn-danger-soft ' + cls;
+      b.setAttribute('data-token-id', id);
+      b.setAttribute('data-token-label', 'Billing');
+      doc.add(b);
+      return b;
+    };
+    const revoke = mkTok('api-token-revoke', 'abc');
+    const del = mkTok('api-token-delete', 'def');
+    const calls = [];
+    boot(doc, win, () => ({ ok: true, json: () => Promise.resolve({ ok: true }) }), calls);
+
+    revoke.dispatch('click');
+    ok('S26g Revoke opens the confirm modal', parts.dialog.open === true);
+    eq('S26g it names the token', parts.titleEl.textContent, 'Revoke token Billing');
+    eq('S26g and says what happens', parts.descEl.textContent,
+      'Anything consuming this token will stop working at once. This action cannot be undone.');
+    eq('S26g and posts nothing yet', calls.length, 0);
+    parts.cancelBtn.dispatch('click');
+    await settle();
+    eq('S26g Cancel posts nothing', calls.length, 0);
+
+    revoke.dispatch('click');
+    parts.confirmBtn.dispatch('click');
+    await settle();
+    eq('S26g confirming posts Settings', calls[0] && calls[0].url, '?page=settings');
+    ok('S26g with the revoke flag and the id',
+      calls[0].body.indexOf('revoke_api_token=1') !== -1 && calls[0].body.indexOf('token_id=abc') !== -1);
+    ok('S26g and the CSRF token', calls[0].body.indexOf('csrf_token=' + TOKEN) !== -1);
+
+    del.dispatch('click');
+    ok('S26g Delete opens the modal too', parts.dialog.open === true);
+    eq('S26g its title names the token', parts.titleEl.textContent, 'Delete token Billing');
+    eq('S26g and its body says the history stays', parts.descEl.textContent,
+      'Remove the token, but keep the audit history.');
+    eq('S26g its confirm says Delete', parts.confirmBtn.textContent, 'Delete');
+    parts.confirmBtn.dispatch('click');
+    await settle();
+    ok('S26g confirming posts the delete',
+      calls[1] && calls[1].body.indexOf('delete_api_token=1') !== -1 && calls[1].body.indexOf('token_id=def') !== -1);
+  }
+
   // S26b — Send is a plain POST with undo on too: the server queues it and
   // the composer closes. An old page that still carries the period input must
   // not bring the AJAX path back.

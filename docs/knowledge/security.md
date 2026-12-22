@@ -169,7 +169,9 @@ The token routes (`api_routes()`: `apiSend` today) are the routes with no sessio
 CSRF: a Bearer token is the credential and it is not ambient. The bootstrap reads that one
 list to skip `session_start()` and the CSRF mint, so adding a route is one edit. The UX
 mirrors Tasssks (generate in Settings, shown once, listed with last-used, revocable) with
-its weaknesses fixed: tokens are scoped and expiring, creation requires password re-auth
+its weaknesses fixed: tokens are scoped and expiring (the one exception is the explicit
+*Never expire* choice, `expiry_days = 'never'`, stored as `expires_at = 0` and read only
+through `api_token_is_expired()`; a missing or zero expiry is still refused), creation requires password re-auth
 (compared `hash_equals()` against the session copy; failures throttle in `api_attempts`
 kind `token_create`, never `login_attempts`, so guessing cannot lock sign-in), and a token
 never travels in a URL.
@@ -182,7 +184,10 @@ per request for no strength. The key is never the stored (unkeyed) hash. The ser
 decrypts nothing. **Token + database together decrypt the identity password** — that
 sentence belongs in every doc surface, with its mitigations: service-limited revocable
 provider identity per token, one token per scope, short-ish expiry, revoke wipes the
-ciphertext. Invalid/expired/revoked are one generic 401; only a proven token lacking the
+ciphertext. Delete (`db_api_token_delete()`) removes only a revoked or really expired row, on
+its own account, so a live token is always revoked first; `api_audit_log` and `api_send_log`
+keep their rows (incident history, and the idempotency guard against a replayed send).
+Invalid/expired/revoked/deleted are one generic 401; only a proven token lacking the
 scope gets 403. Auth failures throttle per `client_ip()` in `api_attempts`, apart from
 `login_attempts`. The audit log records token/action/result only. Creation validates an
 entered identity against IMAP (and SMTP for send) with hosts from the session config, never
@@ -210,8 +215,13 @@ match falls back to the ledger, which stays the primary guard.
 
 ## The sync and assistant scopes
 
-`sync`, `read`, `read:attachments`, `organize`, `draft` join `send:invoice` in
+`sync`, `read`, `read:organize`, `read:attachments`, `draft` join `send:invoice` in
 `api_scopes()`, and their routes join `api_routes()`. The same rules hold, plus:
+
+- **Every `read:*` scope requires `read`** at creation (`read:organize` was plain `organize`
+  until it was renamed before any token existed, so there is no migration). The Settings form
+  ticks `read` with either and unticks both with it. The constraint key and the rate-limit
+  bucket are still named `organize`.
 
 - **`read` is mailbox-content access**; `read:attachments` is separate because bytes are
   the highest-value exfiltration path, and it requires live fetch at creation and at the

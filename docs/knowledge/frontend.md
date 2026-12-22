@@ -49,6 +49,24 @@ never fires the event, so a validation error cannot leave a button spinning.
 `ev.submitter` names the pressed button, which matters because Save draft is not a Send;
 `.btn-primary` is the fallback for Safari before 15.4.
 
+**Create token** is a two-step submit. The `<dialog class="api-token-dialog">` lives *inside*
+the form, so its `current_password` posts with it. The first submit (fired only once the
+browser has validated the other fields) is prevented and opens the modal. The password gets
+`required` only while the modal is open, because a hidden required field blocks the first click;
+Cancel and the dialog's `close` event (Esc) remove it. Any submit while the modal is open is the
+real post (Enter's implicit submitter is Create token, not Confirm), so it marks the modal's
+`.btn-confirm-primary` busy, and a submit while that is busy is refused. A refused create comes
+back filled in: `api_token_create_refuse()` keeps `api_token_form_keep($_POST)` (never a
+password) in the session for one Settings render.
+
+The **token list and create panel**: once a token exists, everything from Best practices to
+Create token is a `.api-token-panel.hidden`, opened by `.api-token-add` (which hides its own
+row and focuses Label) and folded by `.api-token-cancel` (`tabindex="-1"`, so Tab from the last
+field lands on Create). A refused create renders the panel open. The **new token** is shown once
+in `.api-token-new-dialog`, which opens itself on load. Copy reports on its own button, not a
+toast, because a toast sits under the modal's top layer; without `win.navigator.clipboard` (an
+insecure origin) it says to copy by hand, and the token text is `user-select:all`.
+
 ## Dialog-first controls must not claim to work
 Move and Delete open a picker that can be cancelled, so `readerActionClick()` skips
 `[data-move]` / `[data-delete]`, and their confirm paths call

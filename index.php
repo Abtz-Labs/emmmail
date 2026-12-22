@@ -46,6 +46,7 @@ define('TABLER_SPRITE', <<<'SVG'
 <symbol id="tabler-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M12 3c.132 0 .263 0 .393 0a7.5 7.5 0 0 0 7.92 12.446a9 9 0 1 1 -8.313 -12.454z" /></symbol>
 <symbol id="tabler-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M14 8v-2a2 2 0 0 0 -2 -2h-7a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h7a2 2 0 0 0 2 -2v-2" /><path d="M9 12h12l-3 -3" /><path d="M18 15l3 -3" /></symbol>
 <symbol id="tabler-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M12 5l0 14" /><path d="M5 12l14 0" /></symbol>
+<symbol id="tabler-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M7 7m0 2.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></symbol>
 <symbol id="tabler-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z" /><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0" /></symbol>
 <symbol id="tabler-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M3 3h18v3a1 1 0 0 1 -1 1h-1a1 1 0 0 0 -1 1v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a1 1 0 0 0 -1 -1h-1a1 1 0 0 1 -1 -1z" /><path d="M8 13h8" /><path d="M8 17h8" /><path d="M10 21h4" /></symbol>
 <symbol id="tabler-markdown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none" /><path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2l0 -10" /><path d="M7 15v-6l2 2l2 -2v6" /><path d="M14 13l2 2l2 -2m-2 2v-6" /></symbol>
@@ -3589,6 +3590,25 @@ function db_api_token_revoke(string $id, string $accountKey, int $now): bool
       SET revoked_at = ?, credential_cipher = '', body_key_cipher = NULL
       WHERE id = ? AND account_key = ? AND revoked_at IS NULL");
     $stmt->execute([$now, $id, $accountKey]);
+    return $stmt->rowCount() === 1;
+  } catch (Throwable $e) {
+    return false;
+  }
+}
+
+// Remove a token row for good. Only one that can no longer authenticate --
+// revoked, or past a real expiry -- and only on its own account, so a live
+// token is always revoked first. The audit and send logs keep their rows:
+// the history of a revoked token is what an incident needs, and the send log
+// is what keeps a replayed idempotency key from sending twice.
+function db_api_token_delete(string $id, string $accountKey, int $now): bool
+{
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $stmt = $pdo->prepare('DELETE FROM api_tokens WHERE id = ? AND account_key = ?
+      AND (revoked_at IS NOT NULL OR (expires_at != 0 AND expires_at <= ?))');
+    $stmt->execute([$id, $accountKey, $now]);
     return $stmt->rowCount() === 1;
   } catch (Throwable $e) {
     return false;
@@ -7872,7 +7892,7 @@ function api_routes(): array
 
 function api_scopes(): array
 {
-  return ['send:invoice', 'sync', 'read', 'read:attachments', 'organize', 'draft'];
+  return ['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'];
 }
 
 // id for lookup, secret for proof. 32 random bytes of secret, base64url.
@@ -7968,13 +7988,19 @@ function api_token_validate_creation(array $in, array $ctx): array
   if (in_array('read:attachments', $scopes, true) && !in_array('read', $scopes, true)) {
     $errors[] = 'Attachment download needs the read scope too.';
   }
+  if (in_array('read:organize', $scopes, true) && !in_array('read', $scopes, true)) {
+    $errors[] = 'Organize needs the read scope too.';
+  }
   if (in_array('read:attachments', $scopes, true) && empty($in['read_live'])) {
     $errors[] = 'Attachment download needs live fetch: attachment bytes are never cached.';
   }
 
-  $expiryDays = (int)($in['expiry_days'] ?? 0);
-  if (!in_array($expiryDays, [30, 90, 180, 365], true)) {
-    $errors[] = 'Pick an expiry: 30, 90, 180 or 365 days. Tokens always expire.';
+  // 'never' is an explicit choice, stored as expires_at 0. A missing or zero
+  // value is still refused, so a dropped field never means forever.
+  $neverExpires = ($in['expiry_days'] ?? null) === 'never';
+  $expiryDays = $neverExpires ? 0 : (int)($in['expiry_days'] ?? 0);
+  if (!$neverExpires && !in_array($expiryDays, [30, 90, 180, 365], true)) {
+    $errors[] = 'Pick an expiry: 30, 90, 180 or 365 days, or never.';
   }
 
   $source = (string)($in['credential_source'] ?? 'session');
@@ -8048,7 +8074,7 @@ function api_token_validate_creation(array $in, array $ctx): array
     }
     $readFolders[] = $folder;
   }
-  if (in_array('read', $scopes, true) || in_array('organize', $scopes, true)) {
+  if (in_array('read', $scopes, true) || in_array('read:organize', $scopes, true)) {
     $constraints['read'] = ['live' => !empty($in['read_live']), 'folders' => $readFolders];
     $constraints['organize'] = ['folders' => $readFolders];
   }
@@ -8064,12 +8090,20 @@ function api_token_validate_creation(array $in, array $ctx): array
     'errors' => $errors,
     'label' => $label,
     'scopes' => $scopes,
-    'expires_at' => (int)($ctx['now'] ?? time()) + $expiryDays * 86400,
+    'expires_at' => $neverExpires ? 0 : (int)($ctx['now'] ?? time()) + $expiryDays * 86400,
     'credential_source' => $source,
     'identity_username' => $identityUsername,
     'constraints' => $constraints,
     'include_body_key' => !empty($in['include_body_key']),
   ];
+}
+
+// expires_at 0 is the explicit "never expire" choice; any other value is the
+// moment the token stops working.
+function api_token_is_expired(array $row, int $now): bool
+{
+  $expiresAt = (int)($row['expires_at'] ?? 0);
+  return $expiresAt !== 0 && $expiresAt <= $now;
 }
 
 // Authenticate a Bearer header for one scope. Invalid, expired and revoked
@@ -8094,7 +8128,7 @@ function api_token_authenticate(?string $authHeader, string $scope, int $now): a
   if ($parsed === null || $row === null
     || !hash_equals((string)$row['secret_hash'], api_token_secret_hash($parsed['secret']))
     || $row['revoked_at'] !== null
-    || (int)$row['expires_at'] <= $now) {
+    || api_token_is_expired($row, $now)) {
     db_api_attempt_record($ip, 'auth', false, $now, $parsed['id'] ?? '');
     db_api_audit_record($parsed['id'] ?? null, (string)($row['account_key'] ?? ''),
       'auth:' . $scope, 'unauthorized', $now);
@@ -9087,7 +9121,7 @@ function api_organize_destination_check(string $destination, ?array $folderMap):
 // the cached folder list, so a typo cannot create or guess a folder.
 function handle_api_organize(): void
 {
-  $auth = api_route_auth('POST', 'organize');
+  $auth = api_route_auth('POST', 'read:organize');
   $token = $auth['token'];
   $accountKey = (string)$token['account_key'];
   $constraints = $token['constraints']['organize'] ?? ['folders' => []];
@@ -9973,6 +10007,42 @@ function handle_search(): void
 
 // --- Settings ---
 
+// The token form's typed values, kept across a refused create so nothing has
+// to be filled in again. Only the form's own fields, and never a password:
+// the current and the identity password are asked for again.
+function api_token_form_keep(array $post): array
+{
+  $text = fn(string $k): string => is_string($post[$k] ?? null) ? $post[$k] : '';
+  $scopes = is_array($post['token_scopes'] ?? null)
+    ? array_values(array_filter($post['token_scopes'], 'is_string'))
+    : [];
+  return [
+    'token_label' => $text('token_label'),
+    'token_scopes' => $scopes,
+    'token_expiry_days' => $text('token_expiry_days'),
+    'credential_source' => $text('credential_source'),
+    'identity_username' => $text('identity_username'),
+    'send_from' => $text('send_from'),
+    'send_from_name' => $text('send_from_name'),
+    'send_to_allowlist' => $text('send_to_allowlist'),
+    'send_daily_limit' => $text('send_daily_limit'),
+    'send_max_attachment_mb' => $text('send_max_attachment_mb'),
+    'read_folders' => $text('read_folders'),
+    'read_live' => !empty($post['read_live']),
+    'sync_allow_force' => !empty($post['sync_allow_force']),
+    'include_body_key' => !empty($post['include_body_key']),
+  ];
+}
+
+// Every refused token create: the error, the typed form kept for the next
+// Settings render, and back to Settings.
+function api_token_create_refuse(string $message): void
+{
+  flash_set('error', $message);
+  $_SESSION['api_token_form'] = api_token_form_keep($_POST);
+  redirect('?page=settings');
+}
+
 function handle_settings(): void
 {
   require_login();
@@ -9991,7 +10061,18 @@ function handle_settings(): void
     }
     // API tokens: create/revoke branch before the monolithic save below,
     // which would otherwise wipe every setting absent from this POST.
-    if (!empty($_POST['create_api_token']) || !empty($_POST['revoke_api_token'])) {
+    if (!empty($_POST['create_api_token']) || !empty($_POST['revoke_api_token'])
+        || !empty($_POST['delete_api_token'])) {
+      if (!empty($_POST['delete_api_token'])) {
+        $tokenId = (string)($_POST['token_id'] ?? '');
+        $deleted = db_api_token_delete($tokenId, $me, time());
+        if ($deleted) {
+          db_api_audit_record($tokenId, $me, 'token:delete', 'ok', time());
+        }
+        flash_set($deleted ? 'success' : 'error',
+          $deleted ? 'API token deleted.' : 'That token could not be deleted. Revoke it first.');
+        redirect('?page=settings');
+      }
       if (!empty($_POST['revoke_api_token'])) {
         $revoked = db_api_token_revoke((string)($_POST['token_id'] ?? ''), $me, time());
         if ($revoked) {
@@ -10009,15 +10090,13 @@ function handle_settings(): void
       $now = time();
       if (db_api_attempt_count(client_ip(), 'token_create', false, LOGIN_WINDOW_SECONDS, $now)
           >= LOGIN_MAX_FAILURES) {
-        flash_set('error', 'Too many failed attempts. Wait a few minutes and try again.');
-        redirect('?page=settings');
+        api_token_create_refuse('Too many failed attempts. Wait a few minutes and try again.');
       }
       $sessionPassword = session_decrypt((string)($_SESSION['pass'] ?? ''));
       $currentPassword = (string)($_POST['current_password'] ?? '');
       if ($sessionPassword === '' || !hash_equals($sessionPassword, $currentPassword)) {
         db_api_attempt_record(client_ip(), 'token_create', false, $now);
-        flash_set('error', 'Current password did not match. No token was created.');
-        redirect('?page=settings');
+        api_token_create_refuse('Current password did not match. No token was created.');
       }
       $identities = send_as_identities($me, current_email());
       $valid = api_token_validate_creation([
@@ -10041,8 +10120,7 @@ function handle_settings(): void
         'now' => $now,
       ]);
       if (!$valid['ok']) {
-        flash_set('error', implode(' ', $valid['errors']));
-        redirect('?page=settings');
+        api_token_create_refuse(implode(' ', $valid['errors']));
       }
       // Credential: the session password, or a separately entered provider
       // identity (service-limited, revocable) validated against IMAP --
@@ -10077,8 +10155,7 @@ function handle_settings(): void
         }
         if (!$imapOk || !$smtpOk) {
           db_api_attempt_record(client_ip(), 'token_create', false, $now);
-          flash_set('error', 'The identity could not sign in. No token was created.');
-          redirect('?page=settings');
+          api_token_create_refuse('The identity could not sign in. No token was created.');
         }
       }
       $gen = api_token_generate();
@@ -10110,8 +10187,7 @@ function handle_settings(): void
         'expires_at' => $valid['expires_at'],
       ]);
       if (!$created) {
-        flash_set('error', 'The token could not be stored. Nothing was created.');
-        redirect('?page=settings');
+        api_token_create_refuse('The token could not be stored. Nothing was created.');
       }
       db_api_audit_record($gen['id'], $me, 'token:create', 'ok', $now);
       // Shown exactly once: parked encrypted in the session for the next
@@ -10180,6 +10256,9 @@ function handle_settings(): void
     $newApiToken = session_decrypt((string)$_SESSION['new_api_token']);
     unset($_SESSION['new_api_token']);
   }
+  // One-shot too: the token form as typed before a refused create.
+  $apiTokenForm = is_array($_SESSION['api_token_form'] ?? null) ? $_SESSION['api_token_form'] : [];
+  unset($_SESSION['api_token_form']);
   render_settings([
     'emails_per_page' => (int)user_setting('emails_per_page', DEFAULT_EMAILS_PER_PAGE),
     'display_name'    => (string)user_setting('display_name', strstr((string)current_email(), '@', true) ?: (string)current_email()),
@@ -10208,6 +10287,7 @@ function handle_settings(): void
     'storage' => $storage,
     'api_tokens' => db_api_tokens_for_account($me),
     'new_api_token' => $newApiToken,
+    'api_token_form' => $apiTokenForm,
     'identities' => send_as_identities($me, current_email()),
     'csrf'            => csrf_page_token(),
   ]);
@@ -11038,15 +11118,15 @@ body.nav-open .nav-backdrop { opacity:1; pointer-events:auto; }
    to quote it -- so the control that was clicked carries the wait: its own icon is
    swapped for a spinner, and it stops accepting clicks so the action cannot be
    fired twice. */
-.btn.busy, .icon-btn.busy, .btn-confirm.busy { pointer-events:none; opacity:.7; }
-.btn.busy svg.ti, .icon-btn.busy svg.ti, .btn-confirm.busy svg.ti { animation:sync-spin .7s linear infinite; }
+.btn.busy, .icon-btn.busy, .btn-confirm.busy, .btn-confirm-primary.busy { pointer-events:none; opacity:.7; }
+.btn.busy svg.ti, .icon-btn.busy svg.ti, .btn-confirm.busy svg.ti, .btn-confirm-primary.busy svg.ti { animation:sync-spin .7s linear infinite; }
 /* A sidebar folder link is an <a>, not a .btn, so the reader rule above misses
    it. Navigating to a cold folder is one of the slowest waits in the app, so
    the folder's own icon becomes the spinner the moment it is clicked. */
 .sidebar .folder-link.busy svg.ti { animation:sync-spin .7s linear infinite; }
 @media (prefers-reduced-motion:reduce) {
   .btn:active, .icon-btn:active { transform:none; }
-  .btn.busy svg.ti, .icon-btn.busy svg.ti, .btn-confirm.busy svg.ti { animation:none; }
+  .btn.busy svg.ti, .icon-btn.busy svg.ti, .btn-confirm.busy svg.ti, .btn-confirm-primary.busy svg.ti { animation:none; }
   .sidebar .folder-link.busy svg.ti { animation:none; }
 }
 .btn-primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent); }
@@ -11371,6 +11451,83 @@ html:has(.compose-actions) { scroll-padding-bottom:80px; }
 @media (prefers-reduced-motion:reduce) {
   .switch-track, .switch-track::after { transition:none; }
 }
+/* A boxed note: the token card's best practices and its usage examples. */
+.settings-callout { margin:16px 0 20px; padding:14px 16px; background:var(--surface-2);
+  border:1px solid var(--border-soft); border-left:3px solid var(--accent); border-radius:var(--radius);
+  color:var(--text-muted); font-size:.82rem; line-height:1.5; }
+.settings-callout:last-child { margin-bottom:0; }
+.settings-callout-title { font-weight:700; color:var(--text); margin-bottom:6px; }
+/* A real heading inside a callout: one step up from the callout title. */
+.settings-callout-heading { margin:0 0 8px; font-size:1rem; font-weight:700; color:var(--text); }
+.settings-callout ul { margin:0; padding-left:1.2em; }
+.settings-callout p { margin:0; }
+.settings-callout p + p { margin-top:10px; }
+.settings-callout-code { display:block; margin:6px 0; padding:8px 10px; background:var(--surface);
+  border:1px solid var(--border-soft); border-radius:6px; color:var(--text);
+  font-family:Consolas,Menlo,monospace; font-size:.92em; white-space:pre-wrap; overflow-wrap:anywhere; }
+/* Rows of switches inside one form group (the token scopes and options). */
+.settings-h3 { font-size:.95rem; font-weight:700; color:var(--text); margin:24px 0 10px; }
+.api-switches .settings-toggle + .settings-toggle { margin-top:12px; }
+/* A grey block of fields that belong to the control right above it: the
+   identity under its radio (indented to the radio text: 18px radio + 10px gap),
+   a scope's settings under its switch. The same grey as .custom-servers. */
+.settings-subform { margin:4px 0 12px; padding:20px; background:var(--surface-2);
+  border:1px solid var(--border-soft); border-radius:var(--radius); }
+.settings-subform .form-group:last-child { margin-bottom:0; }
+.api-identity-fields { margin-left:28px; }
+/* The row after a scope's block lost its `.settings-toggle + .settings-toggle`
+   divider to the block in between, so it gets it back here. */
+.api-switches .settings-subform + .settings-toggle { border-top:1px solid var(--border); padding-top:16px; margin-top:12px; }
+.api-tokens-card .api-send-fields, .api-tokens-card .api-folder-fields { display:none; }
+.api-tokens-card form:has(input[name="token_scopes[]"][value="send:invoice"]:checked) .api-send-fields { display:block; }
+.api-tokens-card form:has(input[name="token_scopes[]"][value="read"]:checked) .api-folder-fields { display:block; }
+.api-switches .settings-subform { margin-top:12px; }
+/* Two short fields side by side (the send limit and cap). */
+.form-row2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.form-row2 .form-group { margin-bottom:0; }
+/* A themed radio, drawn like .mail-pick: `.form-group input` would stretch it. */
+.form-group label.radio-option { display:flex; align-items:center; gap:10px; margin:0 0 8px;
+  font-size:.88rem; font-weight:400; color:var(--text); cursor:pointer; }
+.form-group label.radio-option:last-child { margin-bottom:0; }
+.form-group .radio-option input[type="radio"] { appearance:none; -webkit-appearance:none; display:grid;
+  place-content:center; flex:0 0 18px; width:18px; height:18px; margin:0; padding:0;
+  border:2px solid var(--text-faint); border-radius:50%; background:var(--surface); cursor:pointer; }
+.form-group .radio-option input[type="radio"]::before { content:""; width:8px; height:8px;
+  border-radius:50%; background:var(--on-accent); transform:scale(0); }
+.form-group .radio-option input[type="radio"]:checked { background:var(--accent); border-color:var(--accent); }
+.form-group .radio-option input[type="radio"]:checked::before { transform:scale(1); }
+.form-group .radio-option input[type="radio"]:focus { box-shadow:none; }
+.form-group .radio-option input[type="radio"]:focus-visible { box-shadow:0 0 0 3px var(--ring); }
+.api-tokens-card form:has(input[name="credential_source"][value="session"]:checked) .api-identity-fields { display:none; }
+.form-actions.form-actions-end { justify-content:flex-end; }
+.api-token-form .form-actions { border-top:none; padding-top:0; }
+/* Cancel folds the create panel; it sits left, Create token right. */
+.api-token-cancel { margin-right:auto; }
+/* The token list: one grey box, a row per token, Revoke on the right. The
+   row divider is --border, because --border-soft is the box colour in dark. */
+.api-token-list { margin:16px 0 20px; background:var(--surface-2); border:1px solid var(--border-soft);
+  border-radius:var(--radius); }
+.api-token-row { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:14px 18px; }
+.api-token-row + .api-token-row { border-top:1px solid var(--border); }
+.api-token-info { flex:1; min-width:0; }
+.api-token-head { font-size:.92rem; color:var(--text); overflow-wrap:anywhere; }
+.api-token-detail { margin-top:4px; font-size:.82rem; line-height:1.5; color:var(--text-muted); overflow-wrap:anywhere; }
+.api-token-sep { margin:0 2px; color:var(--text-faint); }
+.api-token-status { display:inline-block; margin-left:4px; padding:1px 8px; border-radius:999px;
+  font-size:.72rem; font-weight:600; vertical-align:1px; background:var(--surface-3); color:var(--text-muted);
+  border:1px solid var(--border); }
+.api-token-status.is-active { background:var(--success-soft); color:var(--text); border-color:transparent; }
+.api-token-action { flex-shrink:0; }
+.api-token-add-row { display:flex; justify-content:flex-end; margin-bottom:24px; }
+/* Qualified: `.api-token-add-row` sets display, and a lone .hidden would win
+   only on source order. */
+.api-token-add-row.hidden { display:none; }
+/* The new token, shown once in its modal. */
+dialog.modal .api-token-value { display:block; margin:16px 0 0; padding:12px 14px; background:var(--surface-2);
+  border:1px solid var(--border-soft); border-radius:10px; color:var(--text);
+  font-family:Consolas,Menlo,monospace; font-size:.86rem; overflow-wrap:anywhere; user-select:all; }
+dialog.modal .api-token-copy-note { margin:8px 0 0; font-size:.82rem; color:var(--text-muted); }
+dialog.modal .api-token-copy-note:empty { display:none; }
 .hint { padding:12px 20px; font-size:.82rem; color:var(--text-muted);
   background:var(--surface-2); border-bottom:1px solid var(--border-soft); }
 
@@ -11392,7 +11549,7 @@ dialog.modal .btn-confirm { background:var(--danger); color:#fff; }
 dialog.modal .btn-confirm:hover { background:var(--danger-hover); }
 dialog.modal .btn-confirm-primary { background:var(--accent); color:#fff; }
 dialog.modal .btn-confirm-primary:hover { background:var(--accent-hover); }
-dialog.modal .folder-name { width:100%; padding:11px 13px; border:1px solid var(--border);
+dialog.modal .folder-name, dialog.modal .api-token-password { width:100%; padding:11px 13px; border:1px solid var(--border);
   border-radius:10px; font-size:.92rem; background:var(--surface); color:var(--text); }
 dialog.modal .move-dest { width:100%; padding:11px 13px; border:1px solid var(--border);
   border-radius:10px; font-size:.92rem; background:var(--surface); color:var(--text);
@@ -12268,6 +12425,93 @@ function js_inline(): string
     // No AJAX, with undo on or off: the browser posts the form, the server
     // sends or queues it, and the composer closes. A second Send from the same
     // composer (Back) is refused by the server (compose_id).
+  });
+  // Create token. The step-up password is asked for only after the click, in
+  // a modal inside the form: the first submit (the browser has already checked
+  // the other fields) opens it instead of posting. The password is required
+  // only while the modal is open, since a hidden required field would block
+  // that first click. Confirming posts the form; its button reports the wait
+  // and refuses a second submit until the page goes, and pageshow clears it.
+  $('.api-token-form').on('submit', function(ev){
+    var form = this;
+    var dlg = form.querySelectorAll('.api-token-dialog')[0];
+    if (!dlg) return;
+    var confirmBtn = dlg.querySelectorAll('.btn-confirm-primary')[0];
+    if (confirmBtn && confirmBtn.classList.contains('busy')) { ev.preventDefault(); return; }
+    var pw = dlg.querySelectorAll('.api-token-password')[0];
+    if (!dlg.hasAttribute('open')) {
+      ev.preventDefault();
+      if (pw) { pw.value = ''; pw.setAttribute('required', ''); }
+      dlg.showModal();
+      if (pw) pw.focus();
+      return;
+    }
+    // Open: Confirm, or Enter in the password field (whose implicit submitter
+    // is the form's first button, Create token). Either way this is the post.
+    markBusy(confirmBtn);
+  });
+  $('.api-token-dialog').each(function(){
+    var dlg = this;
+    var forget = function(){
+      var pw = dlg.querySelectorAll('.api-token-password')[0];
+      if (pw) pw.removeAttribute('required');
+    };
+    var cancel = dlg.querySelectorAll('.btn-cancel')[0];
+    if (cancel) $(cancel).on('click', function(){ dlg.close(); forget(); });
+    // Esc closes the dialog natively.
+    $(dlg).on('close', forget);
+  });
+  // Every read:* scope needs read (the server refuses one without it), so
+  // ticking one ticks read, and unticking read unticks them.
+  $('.api-scope').on('change', function(){
+    var all = doc.querySelectorAll('.api-scope');
+    var value = this.value;
+    for (var i = 0; i < all.length; i++) {
+      var other = all[i];
+      if (value.indexOf('read:') === 0 && this.checked && other.value === 'read') other.checked = true;
+      if (value === 'read' && !this.checked && other.value.indexOf('read:') === 0) other.checked = false;
+    }
+  });
+  // The create panel: folded behind Add new token once a token exists.
+  $('.api-token-add').on('click', function(){
+    var row = this.closest ? this.closest('.api-token-add-row') : this.parentNode;
+    var panel = doc.querySelector('.api-token-panel');
+    if (!panel) return;
+    panel.classList.remove('hidden');
+    if (row) row.classList.add('hidden');
+    var label = panel.querySelector('[name="token_label"]');
+    if (label) label.focus();
+  });
+  $('.api-token-cancel').on('click', function(){
+    var panel = doc.querySelector('.api-token-panel');
+    var row = doc.querySelector('.api-token-add-row');
+    if (panel) panel.classList.add('hidden');
+    if (row) row.classList.remove('hidden');
+  });
+  // The just-created token: its modal opens itself, and Copy says on its own
+  // button that it worked (a toast would sit under the modal). Without the
+  // clipboard API (an insecure origin) it says to copy by hand; the token
+  // text is user-select:all, so one click selects it.
+  $('.api-token-new-dialog').each(function(){
+    var dlg = this;
+    if (!dlg.hasAttribute('open') && dlg.showModal) dlg.showModal();
+    var done = dlg.querySelectorAll('.api-token-done')[0];
+    if (done) $(done).on('click', function(){ dlg.close(); });
+    var copy = dlg.querySelectorAll('.api-token-copy')[0];
+    var value = dlg.querySelectorAll('.api-token-value')[0];
+    var note = dlg.querySelectorAll('.api-token-copy-note')[0];
+    var byHand = function(){
+      if (note) note.textContent = 'Copying is not available here. Select the token and copy it by hand.';
+    };
+    if (copy && value) $(copy).on('click', function(){
+      var clip = win.navigator && win.navigator.clipboard;
+      if (!clip || !clip.writeText) { byHand(); return; }
+      clip.writeText(value.textContent).then(function(){
+        var label = copy.querySelectorAll('.btn-label')[0];
+        if (label) label.textContent = 'Copied';
+        if (note) note.textContent = '';
+      }, byHand);
+    });
   });
   // The undo-send bar, on every signed-in page (view_undo_bars()). It counts
   // against a deadline, not by steps, because a background tab slows its
@@ -14292,6 +14536,26 @@ JS
       'Folders are re-downloaded as you open them. No mail is lost.', 'Clear cache');
   };
 
+  // API token rows: Revoke and Delete both ask first.
+  win.confirmTokenRevoke = function(id, label) {
+    if (!id) return;
+    openConfirm('?page=settings', { revoke_api_token: '1', token_id: id },
+      'Revoke token ' + (label || id),
+      'Anything consuming this token will stop working at once. This action cannot be undone.', 'Revoke');
+  };
+  win.confirmTokenDelete = function(id, label) {
+    if (!id) return;
+    openConfirm('?page=settings', { delete_api_token: '1', token_id: id },
+      'Delete token ' + (label || id),
+      'Remove the token, but keep the audit history.', 'Delete');
+  };
+  $('.api-token-revoke').on('click', function(){
+    win.confirmTokenRevoke(this.getAttribute('data-token-id'), this.getAttribute('data-token-label'));
+  });
+  $('.api-token-delete').on('click', function(){
+    win.confirmTokenDelete(this.getAttribute('data-token-id'), this.getAttribute('data-token-label'));
+  });
+
   win.newFolder = function() {    var dlg = doc.querySelector('#folder-dialog');
     if (!dlg) return;
     var input = dlg.querySelectorAll('.folder-name')[0];
@@ -16029,14 +16293,12 @@ function view_api_tokens_card(array $d): string
   $csrf = h($d['csrf'] ?? '');
   $h = '<div class="card cache-card api-tokens-card">'
     . '<h2 class="settings-sub">API tokens</h2>'
-    . '<div class="settings-note">Tokens let an external tool, a sync worker or an assistant '
-    . 'act on this mailbox without a browser session, like API tokens in Tasssks. '
-    . 'Create <strong>one token per scope</strong>, give it the shortest expiry that works, '
-    . 'and prefer a separate, service-limited provider identity over your main password: '
-    . 'the token together with this server\'s database can decrypt the credential it seals, '
-    . 'so either half alone must be useless. A token is <strong>shown only once</strong>, '
-    . 'at creation; the server keeps only its hash. The <code>read</code> scope is mailbox-content '
-    . 'access -- treat it like the password itself.</div>';
+    . '<div class="settings-note">Tokens let an external tool, a worker, or an AI assistant act on '
+    . 'this mailbox without a browser session.</div>'
+    . '<div class="settings-callout"><div class="settings-callout-title">Best practices</div><ul>'
+    . '<li>Create one token per scope with the shortest expiry possible</li>'
+    . '<li>Prefer a separate, service-limited provider identity over your main password</li>'
+    . '</ul></div>';
 
   if (!empty($d['new_api_token'])) {
     $h .= '<div class="form-group"><label>Your new token -- copy it now, it is shown only once</label>'
@@ -16049,13 +16311,14 @@ function view_api_tokens_card(array $d): string
     $h .= '<div class="api-token-list">';
     foreach ($tokens as $t) {
       $status = $t['revoked_at'] !== null ? 'revoked'
-        : ((int)$t['expires_at'] <= time() ? 'expired' : 'active');
+        : (api_token_is_expired($t, time()) ? 'expired' : 'active');
       $h .= '<div class="cache-row"><div class="cache-info">'
         . '<strong>' . h($t['label']) . '</strong> '
         . '<span class="settings-note">' . h(implode(', ', $t['scopes'])) . ' &middot; '
         . h($status) . ' &middot; signs in as ' . h($t['mail_username']) . '<br>'
         . 'Created ' . h(date('Y-m-d', (int)$t['created_at']))
-        . ' &middot; expires ' . h(date('Y-m-d', (int)$t['expires_at']))
+        . ' &middot; ' . ((int)$t['expires_at'] === 0 ? 'never expires'
+          : 'expires ' . h(date('Y-m-d', (int)$t['expires_at'])))
         . ' &middot; last used ' . ($t['last_used_at'] ? h(relative_time((int)$t['last_used_at'], time())) : 'never')
         . '</span></div>';
       if ($status === 'active') {
@@ -16071,87 +16334,214 @@ function view_api_tokens_card(array $d): string
     $h .= '</div>';
   }
 
+  $tokens = $d['api_tokens'] ?? [];
+  // A refused create comes back with what was typed (api_token_form_keep()),
+  // so nothing has to be filled in again. Passwords are never refilled.
+  $old = $d['api_token_form'] ?? [];
+  $h = '<div class="card cache-card api-tokens-card">'
+    . '<h2 class="settings-sub">API tokens</h2>'
+    . '<div class="settings-note">Tokens let an external tool, a worker, or an AI assistant act on '
+    . 'this mailbox without a browser session.</div>';
+
+  // Shown once, in a modal that opens itself (js_inline()), with Copy.
+  if (!empty($d['new_api_token'])) {
+    $h .= '<dialog class="modal api-token-new-dialog"><h3 class="modal-title">Your new token</h3>'
+      . '<p class="modal-desc">Copy it now: it is shown only once. Only its hash is kept.</p>'
+      . '<code class="api-token-value">' . h($d['new_api_token']) . '</code>'
+      . '<p class="api-token-copy-note" aria-live="polite"></p>'
+      . '<div class="modal-actions"><button class="btn-cancel api-token-done" type="button">Done</button>'
+      . '<button class="btn-confirm-primary api-token-copy" type="button" autofocus>' . icon('copy')
+      . '<span class="btn-label">Copy</span></button>'
+      . '</div></dialog>';
+  }
+
+  if ($tokens !== []) {
+    $sep = ' <span class="api-token-sep">&bull;</span> ';
+    $now = time();
+    $h .= '<div class="api-token-list">';
+    foreach ($tokens as $t) {
+      $status = $t['revoked_at'] !== null ? 'revoked'
+        : (api_token_is_expired($t, $now) ? 'expired' : 'active');
+      $expiresAt = (int)$t['expires_at'];
+      $expiry = $expiresAt === 0 ? 'Never expires'
+        : ($expiresAt <= $now ? 'Expired on ' : 'Expires on ') . h(date('Y-m-d', $expiresAt));
+      $h .= '<div class="api-token-row"><div class="api-token-info">'
+        . '<div class="api-token-head"><strong>' . h($t['label']) . '</strong> '
+        . '<span class="api-token-status is-' . $status . '">' . ucfirst($status) . '</span>'
+        . $sep . 'Signs in as ' . h($t['mail_username']) . '</div>'
+        . '<div class="api-token-detail">Scopes: '
+        . implode(', ', array_map(fn($sc) => '<code>' . h($sc) . '</code>', $t['scopes'])) . '</div>'
+        . '<div class="api-token-detail">Created on ' . h(date('Y-m-d', (int)$t['created_at']))
+        . $sep . $expiry . $sep
+        . ($t['last_used_at'] ? 'Last used ' . h(relative_time((int)$t['last_used_at'], $now)) : 'Never used')
+        . '</div></div>';
+      // Both ask first, in the shared confirm modal (js_inline()), which
+      // posts the flag and the id with the CSRF token.
+      $tokenAttrs = ' data-token-id="' . h($t['id']) . '" data-token-label="' . h($t['label']) . '"';
+      if ($status === 'active') {
+        $h .= '<div class="api-token-action"><button type="button" class="btn btn-pill btn-danger-soft api-token-revoke"'
+          . $tokenAttrs . '>Revoke</button></div>';
+      } else {
+        $h .= '<div class="api-token-action"><button type="button" class="btn btn-pill btn-danger-soft api-token-delete"'
+          . $tokenAttrs . '>Delete</button></div>';
+      }
+      $h .= '</div>';
+    }
+    $h .= '</div>';
+  }
+
+  // Everything from the best practices to Create token. Open when there is no
+  // token yet, or when a refused create came back; otherwise folded behind
+  // Add new token, which the panel's Cancel brings back.
+  $panelOpen = $tokens === [] || $old !== [];
+  if ($tokens !== []) {
+    $h .= '<div class="api-token-add-row' . ($panelOpen ? ' hidden' : '') . '">'
+      . '<button type="button" class="btn btn-pill api-token-add">' . icon('plus') . ' Add new token</button></div>';
+  }
+  $h .= '<div class="api-token-panel' . ($panelOpen ? '' : ' hidden') . '">'
+    . '<div class="settings-callout"><div class="settings-callout-title">Best practices</div><ul>'
+    . '<li>Create one token per scope with the shortest expiry possible</li>'
+    . '<li>Prefer a separate, service-limited provider identity over your main password</li>'
+    . '</ul></div>';
+  $val = fn(string $k, string $default = ''): string => h((string)($old[$k] ?? $default));
+  $on = fn(bool $cond): string => $cond ? ' checked' : '';
+  $oldScopes = $old['token_scopes'] ?? [];
+  $expiry = (string)($old['token_expiry_days'] ?? '90');
+  $source = (string)($old['credential_source'] ?? 'identity');
   $scopeOptions = [
     'send:invoice' => 'Send invoice (one fixed From, allowlisted recipients, PDF only)',
     'sync' => 'Sync worker (keeps the cache warm; counts only, no content)',
     'read' => 'Read (assistant: folders, list, search, message text)',
+    'read:organize' => 'Organize (needs Read; mark read/unread, archive, move -- never delete, never to Trash or Spam)',
     'read:attachments' => 'Download attachments (needs Read and live fetch)',
-    'organize' => 'Organize (mark read/unread, archive, move -- never delete, never to Trash or Spam)',
     'draft' => 'Draft (append a draft; never sends)',
   ];
-  $h .= '<form method="POST" action="?page=settings">'
+  // Each scope's own fields sit right under its switch and show only while it
+  // is on (a :has() rule, no JS). The folder allowlist serves read and
+  // read:organize both, so it follows read:organize, right under read.
+  $sendFields = '<div class="settings-subform api-send-fields">'
+    . '<div class="form-group"><label>From</label><select name="send_from">';
+  foreach ($d['identities'] ?? [] as $identity) {
+    $sendFields .= '<option value="' . h($identity['address']) . '"'
+      . (($old['send_from'] ?? null) === $identity['address'] ? ' selected' : '') . '>'
+      . h(identity_option_label($identity)) . '</option>';
+  }
+  $sendFields .= '</select></div>'
+    . '<div class="form-group"><label>From name</label>'
+    . '<input type="text" name="send_from_name" value="' . $val('send_from_name') . '" placeholder="Example Billing"></div>'
+    . '<div class="form-group"><label>Recipient allowlist (one per line)</label>'
+    . '<textarea name="send_to_allowlist" rows="2" placeholder="client@example.org">' . $val('send_to_allowlist') . '</textarea></div>'
+    . '<div class="form-row2">'
+    . '<div class="form-group"><label>Daily limit</label>'
+    . '<input type="number" name="send_daily_limit" min="1" max="50" value="' . $val('send_daily_limit', '5') . '"></div>'
+    . '<div class="form-group"><label>Attachment cap (MiB)</label>'
+    . '<input type="number" name="send_max_attachment_mb" min="1" max="10" value="' . $val('send_max_attachment_mb', '5') . '"></div>'
+    . '</div>'
+    . '</div>';
+  $folderFields = '<div class="settings-subform api-folder-fields">'
+    . '<div class="form-group"><label>Folder allowlist for read and organize (one per line, blank = all)</label>'
+    . '<textarea name="read_folders" rows="2" placeholder="INBOX">' . $val('read_folders') . '</textarea></div>'
+    . '</div>';
+  $h .= '<form method="POST" action="?page=settings" class="api-token-form">'
     . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
     . '<input type="hidden" name="create_api_token" value="1">'
     . '<div class="form-group"><label>Label</label>'
-    . '<input type="text" name="token_label" maxlength="80" placeholder="e.g. Monthly invoice sender" required></div>'
-    . '<div class="form-group"><label>Scopes (one token per scope is the safe shape)</label>';
+    . '<input type="text" name="token_label" maxlength="80" value="' . $val('token_label') . '" '
+    . 'placeholder="e.g. Monthly invoice sender" required></div>'
+    . '<div class="form-group api-switches"><h3 class="settings-h3">Scopes (one token per scope is the safe shape)</h3>';
   foreach ($scopeOptions as $scope => $text) {
-    $h .= '<label class="settings-note" style="display:block">'
-      . '<input type="checkbox" name="token_scopes[]" value="' . h($scope) . '"> '
-      . '<code>' . h($scope) . '</code> -- ' . h($text) . '</label>';
+    $h .= api_token_switch_row('token-scope-' . preg_replace('/[^a-z]+/', '-', $scope), 'token_scopes[]', $scope,
+      '<code>' . h($scope) . '</code>', $text, in_array($scope, $oldScopes, true), 'api-scope');
+    if ($scope === 'send:invoice') {
+      $h .= $sendFields;
+    } elseif ($scope === 'read:organize') {
+      $h .= $folderFields;
+    }
   }
   $h .= '</div>'
     . '<div class="form-group"><label>Expires after</label>'
-    . '<select name="token_expiry_days">'
-    . '<option value="30">30 days</option><option value="90" selected>90 days</option>'
-    . '<option value="180">180 days</option><option value="365">365 days</option></select></div>'
-    . '<div class="form-group"><label>Credential the token seals</label>'
-    . '<label class="settings-note" style="display:block">'
-    . '<input type="radio" name="credential_source" value="identity" checked> '
-    . 'A separate provider identity (recommended: service-limited and revocable on its own)</label>'
-    . '<label class="settings-note" style="display:block">'
-    . '<input type="radio" name="credential_source" value="session"> '
-    . 'My main account password</label></div>'
-    . '<div class="form-group"><label>Identity username</label>'
-    . '<input type="text" name="identity_username" autocomplete="off" '
-    . 'placeholder="identity@example.com"></div>'
-    . '<div class="form-group"><label>Identity password</label>'
-    . '<input type="password" name="identity_password" autocomplete="new-password"></div>'
-    . '<div class="settings-note">The identity must belong to this same mailbox. It is checked '
-    . 'against the mail server before the token is created, then stored only encrypted under '
-    . 'the token itself.</div>'
-    . '<div class="form-group"><label>Send: From (send:invoice scope)</label>'
-    . '<select name="send_from">';
-  foreach ($d['identities'] ?? [] as $identity) {
-    $h .= '<option value="' . h($identity['address']) . '">' . h(identity_option_label($identity)) . '</option>';
+    . '<select name="token_expiry_days">';
+  foreach (['30' => '30 days', '90' => '90 days', '180' => '180 days', '365' => '365 days',
+    'never' => 'Never expire (not recommended)'] as $value => $text) {
+    $h .= '<option value="' . $value . '"' . ($expiry === (string)$value ? ' selected' : '') . '>' . $text . '</option>';
   }
   $h .= '</select></div>'
-    . '<div class="form-group"><label>Send: From name</label>'
-    . '<input type="text" name="send_from_name" placeholder="Example Billing"></div>'
-    . '<div class="form-group"><label>Send: recipient allowlist (one per line)</label>'
-    . '<textarea name="send_to_allowlist" rows="2" placeholder="client@example.org"></textarea></div>'
-    . '<div class="form-group"><label>Send: daily limit</label>'
-    . '<input type="number" name="send_daily_limit" min="1" max="50" value="5"></div>'
-    . '<div class="form-group"><label>Send: attachment cap (MiB)</label>'
-    . '<input type="number" name="send_max_attachment_mb" min="1" max="10" value="5"></div>'
-    . '<div class="form-group"><label>Read/organize: folder allowlist (one per line, blank = all)</label>'
-    . '<textarea name="read_folders" rows="2" placeholder="INBOX"></textarea></div>'
-    . '<label class="settings-note" style="display:block">'
-    . '<input type="checkbox" name="read_live" value="1"> '
-    . 'Read may fetch live from the server (refresh, full-text search, uncached bodies, '
-    . 'attachment downloads). Off = cache only, with freshness reported.</label>'
-    . '<label class="settings-note" style="display:block">'
-    . '<input type="checkbox" name="sync_allow_force" value="1"> '
-    . 'Sync worker may force past the sync throttle.</label>'
-    . '<label class="settings-note" style="display:block">'
-    . '<input type="checkbox" name="include_body_key" value="1"> '
-    . 'Seal the body-cache key in this token (sync prefetch / cached-body reads; without it '
-    . 'a read token cannot open cached bodies). Only with an identity you trust like the account itself.</label>'
-    . '<div class="form-group"><label>Current password (required to create a token)</label>'
-    . '<input type="password" name="current_password" autocomplete="current-password" required></div>'
-    . '<div class="form-actions"><button class="btn btn-primary" type="submit">Create token</button></div>'
+    . '<div class="form-group"><h3 class="settings-h3">Credential the token seals</h3>'
+    . '<label class="radio-option"><input type="radio" name="credential_source" value="identity"' . $on($source !== 'session') . '>'
+    . '<span>A separate provider identity (recommended: service-limited and revocable on its own)</span></label>'
+    // Right under its radio, and shown only while that radio is picked (a
+    // :has() rule, no JS).
+    . '<div class="settings-subform api-identity-fields">'
+    . '<div class="form-group"><label>Identity username</label>'
+    . '<input type="text" name="identity_username" autocomplete="off" value="' . $val('identity_username') . '" '
+    . 'placeholder="identity@example.com"></div>'
+    . '<div class="form-group"><label>Identity password</label>'
+    . '<input type="password" name="identity_password" autocomplete="new-password">'
+    . '<div class="settings-note">The identity must belong to this same mailbox. It is checked '
+    . 'against the mail server before the token is created, then stored only encrypted under '
+    . 'the token itself.</div></div>'
+    . '</div>'
+    . '<label class="radio-option"><input type="radio" name="credential_source" value="session"' . $on($source === 'session') . '>'
+    . '<span>My main account password</span></label></div>'
+    . '<div class="form-group api-switches">'
+    . api_token_switch_row('token-read-live', 'read_live', '1',
+      'Read may fetch live from the server',
+      'Refresh, full-text search, uncached bodies, attachment downloads. Off = cache only, with freshness reported.',
+      !empty($old['read_live']))
+    . api_token_switch_row('token-sync-force', 'sync_allow_force', '1',
+      'Sync worker may force past the sync throttle', '', !empty($old['sync_allow_force']))
+    . api_token_switch_row('token-body-key', 'include_body_key', '1',
+      'Seal the body-cache key in this token',
+      'Sync prefetch and cached-body reads; without it a read token cannot open cached bodies. '
+      . 'Only with an identity you trust like the account itself.', !empty($old['include_body_key']))
+    . '</div>'
+    . '<div class="form-actions form-actions-end">'
+    // Out of the tab order on purpose: Tab from the last field lands on Create.
+    . ($tokens !== [] ? '<button type="button" class="btn api-token-cancel" tabindex="-1">Cancel</button>' : '')
+    . '<button class="btn btn-primary api-token-create" type="submit">'
+    . icon('plus') . ' Create token</button></div>'
+    // The step-up password, asked for only once the rest is filled in. Inside
+    // the form so it posts with it; the JS makes it required only while open,
+    // because a hidden required field would block the first click.
+    . '<dialog class="modal api-token-dialog">'
+    . '<h3 class="modal-title">Confirm your password</h3>'
+    . '<p class="modal-desc">Every token seals a credential, so creating one asks for your current password again.</p>'
+    . '<input type="password" class="api-token-password" name="current_password" autocomplete="current-password">'
+    . '<div class="modal-actions"><button class="btn-cancel" type="button">Cancel</button>'
+    . '<button class="btn-confirm-primary" type="submit">' . icon('plus') . '<span class="btn-label">Create token</span></button>'
+    . '</div></dialog>'
     . '</form>'
-    . '<div class="settings-note">Keep a token in the caller\'s secret store and send it in the '
-    . '<code>Authorization: Bearer</code> header -- never in a URL.</div>'
-    . '<div class="settings-note">Worker example (optional add-on, your crontab, token in a '
-    . '0600 file -- never in the URL):<br>'
-    . '<code>*/5 * * * * EMMMAIL_API_TOKEN=$(cat ~/.emmmail-sync-token) php /path/to/index.php worker</code><br>'
-    . 'or <code>curl -X POST -H "Authorization: Bearer $(cat ~/.emmmail-sync-token)" '
-    . '"https://your-host/?page=apiSync"</code>. '
-    . 'A token file on the same host as the database weakens the separation; '
-    . 'an external scheduler holding the token is stronger.</div>'
+    . '</div>'
+    . '<div class="settings-callout">'
+    . '<h3 class="settings-callout-heading">Setting up a worker</h3>'
+    . '<p>A worker, or unattended process, is supported by Emmmail, and it works through crontab schedules. '
+    . 'An API token is required and should be provided as an <strong>environment variable</strong> or as an <strong>Authorization: Bearer</strong> header. '
+    . 'Use either option below:</p>'
+    . '<p><strong>Crontab</strong>'
+    . '<code class="settings-callout-code">*/5 * * * * EMMMAIL_API_TOKEN=$(cat ~/.emmmail-sync-token) php /path/to/index.php worker</code></p>'
+    . '<p><strong>API</strong>'
+    . '<code class="settings-callout-code">curl -X POST -H &quot;Authorization: Bearer $(cat ~/.emmmail-sync-token)&quot; '
+    . '&quot;https://your-host/?page=apiSync&quot;</code></p>'
+    . '<p>Token file and database on the same server weaken the protection '
+    . '(token + database can unlock the stored mail password).</p>'
+    . '</div>'
     . '</div>';
   return $h;
+}
+
+// One option row of the token form: text on the left, the switch on the
+// right, the same shape as the Settings toggles. $labelHtml is markup.
+function api_token_switch_row(string $id, string $name, string $value, string $labelHtml, string $note,
+  bool $checked = false, string $class = ''): string
+{
+  return '<div class="settings-toggle"><div class="settings-toggle-text">'
+    . '<label for="' . h($id) . '">' . $labelHtml . '</label>'
+    . ($note !== '' ? '<div class="settings-note">' . h($note) . '</div>' : '')
+    . '</div>'
+    . '<label class="switch"><input type="checkbox"' . ($class !== '' ? ' class="' . h($class) . '"' : '')
+    . ' id="' . h($id) . '" name="' . h($name) . '" value="' . h($value) . '"'
+    . ($checked ? ' checked' : '') . '>'
+    . '<span class="switch-track"></span></label></div>';
 }
 
 function view_settings(array $d): string
@@ -16280,7 +16670,6 @@ function view_settings(array $d): string
     . '<button class="btn btn-pill btn-danger-soft" type="submit">' . icon('trash') . ' Clear local cache</button>'
     . '</form></div></div>'
     . '</div>'
-    . view_api_tokens_card($d)
     // The "This browser" card. js_inline() removes it where notifications cannot
     // work at all (no API, or not a secure context), so the button it holds is
     // never a switch that does nothing.
@@ -16293,7 +16682,8 @@ function view_settings(array $d): string
     . '<div class="cache-action">'
     . '<button class="btn btn-pill" type="button" data-notify-toggle>Enable notifications</button>'
     . '</div></div>'
-    . '</div>';
+    . '</div>'
+    . view_api_tokens_card($d);
   return $h;
 }
 

@@ -7301,6 +7301,9 @@ if (function_exists('api_token_validate_creation')) {
     assert_true($v['ok'], 'a well-formed send token validates: ' . implode('; ', $v['errors'] ?? []));
     assert_eq(['send:invoice'], $v['scopes'], 'scopes survive validation');
     assert_eq(2000000000 + 90 * 86400, $v['expires_at'], 'expiry is now plus the chosen days');
+    $never = api_token_validate_creation(array_merge($apiCreateBase, ['expiry_days' => 'never']), $apiCtx);
+    assert_true($never['ok'], 'never expire is an explicit choice: ' . implode('; ', $never['errors'] ?? []));
+    assert_eq(0, $never['expires_at'], 'and is stored as expires_at 0');
     assert_eq('billing@example.com', $v['constraints']['send']['from'], 'send From is fixed in constraints');
     assert_eq(['Client@Example.org', 'second@example.org'], $v['constraints']['send']['allowlist'],
         'allowlist keeps the configured spelling');
@@ -7313,7 +7316,7 @@ if (function_exists('api_token_validate_creation')) {
         'unknown scope' => ['scopes' => ['admin']],
         'a scope this build does not offer' => ['scopes' => ['send:invoice', 'admin:all']],
         'expiry not offered' => ['expiry_days' => 7],
-        'expiry forever' => ['expiry_days' => 0],
+        'expiry missing (zero is not the never choice)' => ['expiry_days' => 0],
         'unknown credential source' => ['credential_source' => 'env'],
         'identity without username' => ['identity_username' => ''],
         'identity username with controls' => ['identity_username' => "a\r\nb@example.com"],
@@ -7406,11 +7409,40 @@ if (function_exists('db_api_token_create') && function_exists('api_token_authent
     assert_eq(401, api_token_authenticate('Bearer ' . $expiredGen['token'], 'read', $apiTestNow)['status'],
         'an expired token is refused');
 
+    [$neverGen] = $apiMakeToken(['read'], [], 0);
+    assert_true(api_token_authenticate('Bearer ' . $neverGen['token'], 'read', $apiTestNow + 100 * 365 * 86400)['ok'],
+        'a never-expiring token (expires_at 0) still authenticates a century on');
+    db_api_token_revoke($neverGen['id'], 'me@example.com|imap.example.com|993', $apiTestNow + 1);
+    assert_eq(401, api_token_authenticate('Bearer ' . $neverGen['token'], 'read', $apiTestNow + 2)['status'],
+        'and revoking it still works');
+    assert_false(api_token_is_expired(['expires_at' => 0], PHP_INT_MAX), 'expires_at 0 never expires');
+    assert_true(api_token_is_expired(['expires_at' => 5], 5), 'a dated token expires at its time');
+    assert_false(api_token_is_expired(['expires_at' => 6], 5), 'and not before');
+
     [$revokeGen] = $apiMakeToken(['read'], [], $apiTestNow + 86400);
     assert_true(db_api_token_revoke($revokeGen['id'], 'me@example.com|imap.example.com|993', $apiTestNow + 40),
         'the owner can revoke');
     assert_eq(401, api_token_authenticate('Bearer ' . $revokeGen['token'], 'read', $apiTestNow + 50)['status'],
         'a revoked token is refused');
+
+    // Delete: only a token that can no longer be used, only by its owner.
+    if (function_exists('db_api_token_delete')) {
+        $ownerKey = 'me@example.com|imap.example.com|993';
+        [$liveGen] = $apiMakeToken(['read'], [], $apiTestNow + 86400);
+        assert_false(db_api_token_delete($liveGen['id'], $ownerKey, $apiTestNow), 'an active token cannot be deleted');
+        [$foreverGen] = $apiMakeToken(['read'], [], 0);
+        assert_false(db_api_token_delete($foreverGen['id'], $ownerKey, $apiTestNow), 'nor a never-expiring one');
+        assert_false(db_api_token_delete($revokeGen['id'], 'other@example.com|imap.example.com|993', $apiTestNow),
+            'another account cannot delete a revoked token (IDOR guard)');
+        assert_true(db_api_token_delete($revokeGen['id'], $ownerKey, $apiTestNow), 'the owner deletes a revoked token');
+        assert_eq(null, db_api_token_get($revokeGen['id']), 'and it is gone');
+        assert_eq(401, api_token_authenticate('Bearer ' . $revokeGen['token'], 'read', $apiTestNow + 60)['status'],
+            'a deleted token answers the same 401');
+        assert_true(db_api_token_delete($expiredGen['id'], $ownerKey, $apiTestNow), 'an expired token can be deleted');
+        assert_false(db_api_token_delete($expiredGen['id'], $ownerKey, $apiTestNow), 'once');
+    } else {
+        failTest('db_api_token_delete() exists');
+    }
     assert_false(db_api_token_revoke($sendGen['id'], 'other@example.com|imap.example.com|993', $apiTestNow + 40),
         'another account cannot revoke this token (IDOR guard)');
 
@@ -7638,6 +7670,263 @@ assert_contains('shown only once', $tokenCard, 'the shown-once warning is in the
 assert_contains('one token per scope', $tokenCard, 'the UI recommends one token per scope');
 assert_contains('current_password', $tokenCard, 'the create form asks for the current password');
 
+group('api tokens: the Settings card layout');
+
+$tokenSettings = view_settings([
+  'csrf' => 'tok', 'emails_per_page' => 20, 'display_name' => 'Test',
+  'show_remote_images' => false, 'image_whitelist' => '', 'signature' => '',
+  'auto_poll' => true, 'undo_period_seconds' => 0,
+  'protected_folders' => '{}', 'folder_list' => [], 'cached_messages' => 0,
+  'identities' => [['address' => 'me@example.com', 'name' => 'Me']],
+]);
+assert_true(strpos($tokenSettings, 'notify-card') !== false
+    && strpos($tokenSettings, 'notify-card') < strpos($tokenSettings, 'api-tokens-card'),
+    'Notifications comes before API tokens');
+$card = view_api_tokens_card(['csrf' => 'tok', 'identities' => [['address' => 'me@example.com', 'name' => 'Me']]]);
+assert_contains('<div class="settings-note">Tokens let an external tool, a worker, or an AI assistant act on '
+    . 'this mailbox without a browser session.</div>', $card, 'the intro is one sentence');
+assert_not_contains('Tasssks', $card, 'the old intro is gone');
+assert_true((bool)preg_match('#<div class="settings-callout">\s*<div class="settings-callout-title">Best practices</div>'
+    . '\s*<ul>\s*<li>Create one token per scope with the shortest expiry possible</li>'
+    . '\s*<li>Prefer a separate, service-limited provider identity over your main password</li>\s*</ul>\s*</div>#',
+    $card), 'best practices sit in a callout');
+assert_true(strpos($card, 'Best practices') < strpos($card, 'name="token_label"'),
+    'and the callout comes before the Label field');
+assert_not_contains('style="display:block"', $card, 'no inline-styled checkbox or radio labels are left');
+foreach (['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'] as $scope) {
+  assert_true((bool)preg_match('#<code>' . preg_quote($scope, '#') . '</code>.*?</div>\s*</div>\s*'
+      . '<label class="switch"><input type="checkbox" class="api-scope" id="[^"]+" name="token_scopes\[\]" value="'
+      . preg_quote($scope, '#') . '"><span class="switch-track"></span></label>#s', $card),
+      "scope $scope is a switch on the right of its text");
+}
+foreach (['read_live', 'sync_allow_force', 'include_body_key'] as $opt) {
+  assert_true((bool)preg_match('#</div>\s*<label class="switch"><input type="checkbox" id="[^"]+" name="'
+      . $opt . '" value="1"><span class="switch-track"></span></label>#', $card),
+      "$opt is a switch on the right of its text");
+}
+assert_eq(9, substr_count($card, 'class="settings-toggle"'), 'every switch is a settings row');
+assert_true((bool)preg_match('#<div class="form-group api-switches"><h3 class="settings-h3">Scopes \(one token per scope is the safe shape\)</h3>#',
+    $card), 'the Scopes heading is an h3');
+assert_true((bool)preg_match('#<div class="form-group"><h3 class="settings-h3">Credential the token seals</h3>#',
+    $card), 'the Credential heading is an h3');
+assert_true((bool)preg_match('#<label class="radio-option"><input type="radio" name="credential_source" value="identity" checked>'
+    . '\s*<span>#', $card), 'the identity radio sits on the left of its text');
+assert_true((bool)preg_match('#<label class="radio-option"><input type="radio" name="credential_source" value="session">'
+    . '\s*<span>#', $card), 'the session radio sits on the left of its text');
+assert_true((bool)preg_match('#value="identity" checked>.*?</label>\s*<div class="settings-subform api-identity-fields">.*name="identity_username"'
+    . '.*name="identity_password".*The identity must belong to this same mailbox.*?</div>\s*</div>\s*</div>\s*'
+    . '<label class="radio-option"><input type="radio" name="credential_source" value="session">#s',
+    $card), 'the identity fields sit right under their radio, before the other one');
+assert_true((bool)preg_match('#value="session">.*?</label>\s*</div>\s*<div class="form-group api-switches">#s', $card),
+    'the credential group closes after the last radio, and the options follow');
+assert_true((bool)preg_match('#<form method="POST" action="\?page=settings" class="api-token-form">.*'
+    . '<div class="form-actions form-actions-end"><button class="btn btn-primary api-token-create" type="submit"><svg[^>]*>.*?</svg> Create token</button></div>#s',
+    $card), 'Create token sits on the right, with an icon');
+assert_true((bool)preg_match('#<div class="form-group"><label>Current password#', $card) === false,
+    'the current password is not asked for up front');
+assert_true((bool)preg_match('#Create token</button></div>\s*<dialog class="modal api-token-dialog">'
+    . '<h3 class="modal-title">Confirm your password</h3>.*?'
+    . '<input type="password" class="api-token-password" name="current_password" autocomplete="current-password">'
+    . '.*?<div class="modal-actions"><button class="btn-cancel" type="button">Cancel</button>'
+    . '<button class="btn-confirm-primary" type="submit"><svg[^>]*>.*?</svg><span class="btn-label">Create token</span></button>'
+    . '</div></dialog></form>#s', $card),
+    'it is asked for in a modal inside the form, so it posts with it');
+assert_not_contains('name="current_password" autocomplete="current-password" required', $card,
+    'and is not required until the modal opens (a hidden required field blocks the first click)');
+assert_contains('.btn-confirm-primary.busy', css_inline(), 'the modal confirm button can show busy');
+assert_contains('.api-token-form .form-actions { border-top:none; padding-top:0; }', css_inline(),
+    'no divider above Create token');
+$afterForm = substr($card, strrpos($card, '</form>'));
+assert_true((bool)preg_match('#^</form></div><div class="settings-callout">'
+    . '<h3 class="settings-callout-heading">Setting up a worker</h3>'
+    . '<p>A worker, or unattended process, is supported by Emmmail, and it works through crontab schedules\. '
+    . 'An API token is required and should be provided as an <strong>environment variable</strong> or as an <strong>Authorization: Bearer</strong> header\. '
+    . 'Use either option below:</p>'
+    . '<p><strong>Crontab</strong><code class="settings-callout-code">\*/5 \* \* \* \* EMMMAIL_API_TOKEN=\$\(cat ~/\.emmmail-sync-token\) php /path/to/index\.php worker</code></p>'
+    . '<p><strong>API</strong><code class="settings-callout-code">curl -X POST -H &quot;Authorization: Bearer \$\(cat ~/\.emmmail-sync-token\)&quot; '
+    . '&quot;https://your-host/\?page=apiSync&quot;</code></p>'
+    . '<p>Token file and database on the same server weaken the protection '
+    . '\(token \+ database can unlock the stored mail password\)\.</p>'
+    . '</div></div>$#', $afterForm), 'the worker note is a callout after the form, with the new copy');
+assert_contains('.settings-callout-heading {', css_inline(), 'the worker heading is styled');
+assert_not_contains('Note: A token file on the same host', $afterForm, 'the old copy is gone');
+$apiCss = css_inline();
+assert_contains('.settings-callout {', $apiCss, 'the callout is styled');
+assert_contains('.api-tokens-card form:has(input[name="credential_source"][value="session"]:checked) .api-identity-fields { display:none; }',
+    $apiCss, 'choosing the main password hides the identity fields, in CSS alone');
+assert_contains('.form-group .radio-option input[type="radio"] {', $apiCss, 'the radio is themed');
+assert_contains('.form-actions.form-actions-end { justify-content:flex-end; }', $apiCss, 'the end-aligned actions row exists');
+assert_contains('.api-identity-fields {', $apiCss, 'the identity fields are a boxed block');
+assert_contains('.settings-h3 {', $apiCss, 'the h3 headings are styled');
+
+// The scope's own fields sit right under its switch and show only while it is on.
+assert_true((bool)preg_match('#value="send:invoice"><span class="switch-track"></span></label></div>\s*'
+    . '<div class="settings-subform api-send-fields">.*?name="send_from".*?name="send_from_name".*?name="send_to_allowlist"'
+    . '.*?<div class="form-row2">\s*<div class="form-group">.*?name="send_daily_limit".*?</div>\s*'
+    . '<div class="form-group">.*?name="send_max_attachment_mb".*?</div>\s*</div>\s*</div>\s*<div class="settings-toggle">#s',
+    $card), 'the send fields sit under the send:invoice switch, limit and cap side by side');
+assert_true((bool)preg_match('#value="read"><span class="switch-track"></span></label></div>\s*'
+    . '<div class="settings-toggle">.*?value="read:organize"><span class="switch-track"></span></label></div>\s*'
+    . '<div class="settings-subform api-folder-fields">.*?name="read_folders".*?</div>\s*</div>\s*'
+    . '<div class="settings-toggle">.*?value="read:attachments">#s',
+    $card), 'read:organize sits right under read, then the shared folder allowlist, then read:attachments');
+assert_not_contains('value="organize"', $card, 'the old organize scope is gone');
+assert_eq(['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'], api_scopes(),
+    'organize is now read:organize');
+assert_eq(1, substr_count($card, 'name="send_from"'), 'the send fields appear once');
+assert_eq(1, substr_count($card, 'name="read_folders"'), 'the folder allowlist appears once');
+assert_contains('.api-tokens-card .api-send-fields, .api-tokens-card .api-folder-fields { display:none; }', $apiCss,
+    'scope fields are hidden by default');
+assert_contains('.api-tokens-card form:has(input[name="token_scopes[]"][value="send:invoice"]:checked) .api-send-fields { display:block; }',
+    $apiCss, 'and the send fields show while send:invoice is on');
+assert_contains('.api-tokens-card form:has(input[name="token_scopes[]"][value="read"]:checked) .api-folder-fields { display:block; }',
+    $apiCss, 'the folder allowlist shows while read is on (every read:* scope needs read)');
+assert_contains('.form-row2 {', $apiCss, 'the two-column row is styled');
+assert_contains('.settings-subform {', $apiCss, 'the grey sub-form block is styled');
+
+// Never expire: offered, not preselected, and shown honestly in the list.
+assert_contains('<option value="never">Never expire (not recommended)</option>', $card, 'never expire is offered');
+assert_contains('<option value="90" selected>90 days</option>', $card, '90 days stays the default');
+$neverList = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [[
+  'id' => 'abc', 'label' => 'Forever', 'scopes' => ['read'], 'mail_username' => 'me@example.com',
+  'created_at' => 1700000000, 'expires_at' => 0, 'last_used_at' => null, 'revoked_at' => null,
+]]]);
+assert_contains('<span class="api-token-status is-active">Active</span>', $neverList, 'a never-expiring token lists as active');
+assert_contains('Never expires', $neverList, 'and says it never expires');
+assert_not_contains('1970', $neverList, 'not a 1970 date');
+
+group('api tokens: the token list, the collapsible create panel, the new-token modal');
+
+$tokRow = fn(array $over) => $over + [
+  'id' => 'abc', 'label' => 'Billing', 'scopes' => ['send:invoice', 'read'], 'mail_username' => 'me@example.com',
+  'created_at' => 1700000000, 'expires_at' => 0, 'last_used_at' => null, 'revoked_at' => null,
+];
+$cardOne = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [$tokRow([])]]);
+assert_true((bool)preg_match('#<div class="api-token-list"><div class="api-token-row"><div class="api-token-info">'
+    . '<div class="api-token-head"><strong>Billing</strong> <span class="api-token-status is-active">Active</span>'
+    . ' <span class="api-token-sep">&bull;</span> Signs in as me@example.com</div>'
+    . '<div class="api-token-detail">Scopes: <code>send:invoice</code>, <code>read</code></div>'
+    . '<div class="api-token-detail">Created on ' . date('Y-m-d', 1700000000)
+    . ' <span class="api-token-sep">&bull;</span> Never expires <span class="api-token-sep">&bull;</span> Never used</div>'
+    . '</div><div class="api-token-action"><button type="button" class="btn btn-pill btn-danger-soft api-token-revoke" '
+    . 'data-token-id="abc" data-token-label="Billing">Revoke</button></div></div>#', $cardOne),
+    'a token row reads label, status, sign-in, then scopes, then dates, and Revoke asks first');
+assert_true(strpos($cardOne, 'api-token-list') < strpos($cardOne, 'Best practices'),
+    'the list comes before the best practices');
+assert_true((bool)preg_match('#</div></div><div class="api-token-add-row"><button type="button" class="btn btn-pill api-token-add">'
+    . '<svg[^>]*>.*?</svg> Add new token</button></div><div class="api-token-panel hidden"><div class="settings-callout">'
+    . '<div class="settings-callout-title">Best practices#s', $cardOne),
+    'with a token, the panel from best practices on is collapsed behind Add new token');
+assert_true((bool)preg_match('#<div class="form-actions form-actions-end"><button type="button" class="btn api-token-cancel" tabindex="-1">Cancel</button>'
+    . '<button class="btn btn-primary api-token-create" type="submit">#', $cardOne),
+    'Cancel sits left of Create token, out of the tab order');
+assert_true((bool)preg_match('#Create token</span></button></div></dialog></form></div>#', $cardOne),
+    'the panel closes after the form');
+$cardNone = view_api_tokens_card(['csrf' => 'tok', 'identities' => []]);
+assert_contains('<div class="api-token-panel">', $cardNone, 'with no token the panel is open');
+assert_not_contains('api-token-add', $cardNone, 'and there is no Add new token');
+assert_not_contains('api-token-cancel', $cardNone, 'nor a Cancel');
+assert_not_contains('api-token-list', $cardNone, 'nor an empty list');
+$cardRefill = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [$tokRow([])],
+  'api_token_form' => api_token_form_keep(['token_label' => 'x'])]);
+assert_contains('<div class="api-token-panel">', $cardRefill, 'a refused create comes back with the panel open');
+assert_contains('<div class="api-token-add-row hidden">', $cardRefill, 'and Add new token hidden');
+$cardStates = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [
+  $tokRow(['id' => 'r', 'revoked_at' => 1700000500]),
+  $tokRow(['id' => 'e', 'expires_at' => 1700000100, 'last_used_at' => 1700000050]),
+  $tokRow(['id' => 'f', 'expires_at' => time() + 86400 * 30]),
+]]);
+assert_contains('<span class="api-token-status is-revoked">Revoked</span>', $cardStates, 'a revoked token says so');
+assert_contains('<span class="api-token-status is-expired">Expired</span>', $cardStates, 'an expired one too');
+assert_contains('Expired on ' . date('Y-m-d', 1700000100), $cardStates, 'with the date it expired');
+assert_contains('Expires on ' . date('Y-m-d', time() + 86400 * 30), $cardStates, 'a live one shows when it will');
+assert_contains('Last used ', $cardStates, 'a used token shows when');
+assert_eq(1, substr_count($cardStates, 'api-token-revoke"'), 'only the live token can be revoked');
+assert_eq(2, substr_count($cardStates, 'api-token-delete"'), 'the revoked and the expired one can be deleted');
+assert_contains('<button type="button" class="btn btn-pill btn-danger-soft api-token-delete" data-token-id="r" data-token-label="Billing">Delete</button>',
+    $cardStates, 'Delete is a quiet button that asks first');
+assert_not_contains('name="revoke_api_token"', $cardStates, 'no row posts on its own any more');
+$cardEsc = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [$tokRow(['label' => 'A "b" <c>'])]]);
+assert_contains('data-token-label="A &quot;b&quot; &lt;c&gt;"', $cardEsc, 'the label in the data attribute is escaped');
+assert_contains('delete_api_token', $settingsBody, 'Settings POST handles a token delete');
+assert_true(strpos($settingsBody, 'delete_api_token') < strpos($settingsBody, "db_set_setting(\$me, 'emails_per_page'"),
+    'before the monolithic settings save');
+assert_contains("'token:delete'", $settingsBody, 'and records it in the audit log');
+assert_contains('win.confirmTokenRevoke', js_inline(), 'Revoke opens the confirm modal');
+assert_contains('win.confirmTokenDelete', js_inline(), 'Delete too');
+$cardNew = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'new_api_token' => 'emm_abc_<x>']);
+assert_not_contains('readonly value=', $cardNew, 'the new token is not in a text field any more');
+assert_true((bool)preg_match('#<dialog class="modal api-token-new-dialog"><h3 class="modal-title">Your new token</h3>'
+    . '<p class="modal-desc">Copy it now: it is shown only once\. Only its hash is kept\.</p>'
+    . '<code class="api-token-value">emm_abc_&lt;x&gt;</code><p class="api-token-copy-note" aria-live="polite"></p>'
+    . '<div class="modal-actions"><button class="btn-cancel api-token-done" type="button">Done</button>'
+    . '<button class="btn-confirm-primary api-token-copy" type="button" autofocus><svg[^>]*>.*?</svg><span class="btn-label">Copy</span></button>'
+    . '</div></dialog>#s', $cardNew), 'it is shown once, escaped, in a modal with Copy');
+$tokCss = css_inline();
+foreach (['.api-token-list {', '.api-token-row + .api-token-row {', '.api-token-status.is-active {',
+    'dialog.modal .api-token-value {', '.api-token-cancel {'] as $rule) {
+  assert_contains($rule, $tokCss, "styled: $rule");
+}
+$tokJs = js_inline();
+assert_contains("\$('.api-token-add').on('click'", $tokJs, 'Add new token opens the panel');
+assert_contains("\$('.api-token-cancel').on('click'", $tokJs, 'Cancel closes it');
+assert_contains("\$('.api-token-new-dialog').each(", $tokJs, 'the new-token modal opens itself');
+
+// A refused create keeps what was typed (never the passwords).
+if (function_exists('api_token_form_keep')) {
+  $kept = api_token_form_keep([
+    'token_label' => 'Billing', 'token_scopes' => ['send:invoice', 'read'], 'token_expiry_days' => '180',
+    'credential_source' => 'session', 'identity_username' => 'id@example.com', 'identity_password' => 'secret1',
+    'current_password' => 'secret2', 'send_from' => 'me@example.com', 'send_from_name' => 'Billing',
+    'send_to_allowlist' => "a@example.org", 'send_daily_limit' => '7', 'send_max_attachment_mb' => '3',
+    'read_folders' => 'INBOX', 'read_live' => '1', 'include_body_key' => '1', 'csrf_token' => 'x',
+  ]);
+  assert_false(array_key_exists('identity_password', $kept), 'the identity password is not kept');
+  assert_false(array_key_exists('current_password', $kept), 'the current password is not kept');
+  assert_false(array_key_exists('csrf_token', $kept), 'nothing outside the form fields is kept');
+  assert_eq(['send:invoice', 'read'], $kept['token_scopes'], 'the scopes are kept');
+  assert_true($kept['read_live'] && $kept['include_body_key'] && !$kept['sync_allow_force'], 'the options are kept as booleans');
+  assert_eq([], api_token_form_keep(['token_scopes' => 'not-an-array'])['token_scopes'], 'a non-array scopes field keeps none');
+  $refilled = view_api_tokens_card(['csrf' => 'tok', 'identities' => [
+    ['address' => 'me@example.com', 'name' => 'Me'], ['address' => 'billing@example.com', 'name' => 'Billing'],
+  ], 'api_token_form' => api_token_form_keep([
+    'token_label' => 'Bill <x>', 'token_scopes' => ['send:invoice', 'read'], 'token_expiry_days' => 'never',
+    'credential_source' => 'session', 'identity_username' => 'id@example.com', 'send_from' => 'billing@example.com',
+    'send_from_name' => 'Billing', 'send_to_allowlist' => "a@example.org", 'send_daily_limit' => '7',
+    'send_max_attachment_mb' => '3', 'read_folders' => 'INBOX', 'sync_allow_force' => '1',
+  ])]);
+  assert_contains('name="token_label" maxlength="80" value="Bill &lt;x&gt;"', $refilled, 'the label is refilled, escaped');
+  assert_contains('value="send:invoice" checked>', $refilled, 'a kept scope is switched on');
+  assert_contains('value="read" checked>', $refilled, 'every kept scope is');
+  assert_not_contains('value="sync" checked>', $refilled, 'and the others stay off');
+  assert_contains('<option value="never" selected>', $refilled, 'the expiry is kept');
+  assert_not_contains('<option value="90" selected>', $refilled, 'and replaces the default');
+  assert_contains('value="session" checked>', $refilled, 'the credential choice is kept');
+  assert_not_contains('value="identity" checked>', $refilled, 'and replaces the default');
+  assert_contains('name="identity_username" autocomplete="off" value="id@example.com"', $refilled, 'the identity username is kept');
+  assert_contains('<option value="billing@example.com" selected>', $refilled, 'the From is kept');
+  assert_contains('name="send_from_name" value="Billing"', $refilled, 'the From name is kept');
+  assert_contains('>a@example.org</textarea>', $refilled, 'the allowlist is kept');
+  assert_contains('name="send_daily_limit" min="1" max="50" value="7"', $refilled, 'the daily limit is kept');
+  assert_contains('name="send_max_attachment_mb" min="1" max="10" value="3"', $refilled, 'the cap is kept');
+  assert_contains('>INBOX</textarea>', $refilled, 'the folders are kept');
+  assert_contains('name="sync_allow_force" value="1" checked>', $refilled, 'a kept option is on');
+  assert_not_contains('name="read_live" value="1" checked>', $refilled, 'and the others stay off');
+  assert_true((bool)preg_match('#name="identity_password" autocomplete="new-password">#', $refilled),
+      'the identity password is never refilled');
+} else {
+  failTest('api_token_form_keep() exists');
+}
+$createBranch = substr($settingsBody, strpos($settingsBody, '// Step-up:'),
+    strpos($settingsBody, "\$_SESSION['new_api_token'] =") - strpos($settingsBody, '// Step-up:'));
+assert_not_contains("flash_set('error'", $createBranch, 'every create refusal goes through the keeping helper');
+assert_true(substr_count($createBranch, 'api_token_create_refuse(') >= 5, 'all five refusals do');
+$refuseBody = $fnBody($apiSrc, 'api_token_create_refuse');
+assert_contains("\$_SESSION['api_token_form'] = api_token_form_keep(\$_POST)", $refuseBody, 'the helper keeps the form');
+assert_contains("unset(\$_SESSION['api_token_form'])", $apiSrc, 'and Settings uses it once');
+$apiJs = js_inline();
+assert_contains("\$('.api-token-form').on('submit'", $apiJs, 'Create token reports its wait on submit');
+
 group('api tokens: sync lease');
 
 if (function_exists('db_api_sync_lease_acquire')) {
@@ -7816,10 +8105,16 @@ assert_false(api_token_validate_creation(array_merge($apiRestBase, [
     'scopes' => ['read:attachments'], 'read_live' => true]), $apiCtx)['ok'],
     'attachments without read are refused');
 assert_false(api_token_validate_creation(array_merge($apiRestBase, [
+    'scopes' => ['read:organize']]), $apiCtx)['ok'],
+    'read:organize without read is refused');
+assert_false(api_token_validate_creation(array_merge($apiRestBase, [
+    'scopes' => ['organize']]), $apiCtx)['ok'],
+    'the old organize scope name is unknown');
+assert_false(api_token_validate_creation(array_merge($apiRestBase, [
     'scopes' => ['read', 'read:attachments'], 'read_live' => false]), $apiCtx)['ok'],
     'attachments on a cache-only token are refused: the bytes are never cached');
 assert_true(api_token_validate_creation(array_merge($apiRestBase, [
-    'scopes' => ['read', 'organize', 'draft']]), $apiCtx)['ok'],
+    'scopes' => ['read', 'read:organize', 'draft']]), $apiCtx)['ok'],
     'several scopes on one token only when explicitly picked');
 
 group('api tokens: folder allowlists agree on case');
@@ -7879,6 +8174,7 @@ if (function_exists('api_organize_destination_check')) {
     failTest('api_organize_destination_check() exists');
 }
 $orgBody = $fnBody($restSrc, 'handle_api_organize');
+assert_contains("api_route_auth('POST', 'read:organize')", $orgBody, 'apiOrganize authorizes the read:organize scope');
 $refuseAt = strpos($orgBody, 'api_organize_destination_check(');
 $connectAt = strpos($orgBody, 'api_imap_for_token(');
 $moveAt = strpos($orgBody, 'moveManyToFolder(');

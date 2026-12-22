@@ -434,7 +434,8 @@ without a browser session, through a **scoped API token** created in
 token, it is shown only once, it is listed with its last-used time, it can be
 revoked, and callers authenticate with `Authorization: Bearer <token>` — no
 session, no CSRF token. The differences are deliberate: tokens are **scoped**
-and **expiring** (30–365 days, never forever), creation asks for your current
+and **expiring** by default (30–365 days; *Never expire* is an explicit,
+not-recommended choice, and such a token lasts until you revoke it), creation asks for your current
 password again, and a token never travels in a URL query string (URLs land in
 logs).
 
@@ -448,7 +449,9 @@ then encrypted under a key derived from the token secret itself (keyed BLAKE2b
 database holds only the token's hash and that ciphertext: **token + database
 together** can decrypt the identity password, either half alone cannot. That
 is why the Settings copy insists on one token per scope, a short-ish expiry,
-and a limited identity. Revoking a token wipes its ciphertext immediately. The
+and a limited identity. Revoking a token wipes its ciphertext immediately; a
+revoked or expired token can then be deleted from the list (its audit entries
+are kept). Both ask for confirmation first. The
 web server must pass the `Authorization` header through to PHP (Apache +
 PHP-FPM sometimes needs `CGIPassAuth On`).
 
@@ -507,11 +510,11 @@ several. Constraints are set at creation, not per request.
 | `send:invoice` | `POST ?page=apiSend` | See above |
 | `sync` | `POST ?page=apiSync` | One worker sync pass (INBOX + Sent + counts); answers counts/status only, never content |
 | `read` | `GET ?page=apiRead&action=folders\|list\|search\|message` | Assistant read: cache-first, freshness reported, text bodies only |
+| `read:organize` | `POST ?page=apiOrganize` | Mark read/unread, archive, move to an existing folder — never delete, never into Trash or Spam; needs `read` |
 | `read:attachments` | `GET ?page=apiRead&action=attachment` | Download one attachment (base64 JSON); needs `read` and live fetch |
-| `organize` | `POST ?page=apiOrganize` | Mark read/unread, archive, move to an existing folder — never delete, never into Trash or Spam |
 | `draft` | `POST ?page=apiDraft` | Append a Markdown draft to Drafts; never sends |
 
-Read and organize share an optional **folder allowlist** (blank = every
+`read` and `read:organize` share an optional **folder allowlist** (blank = every
 folder), matched case-insensitively: the source folder, and a `move`
 destination, must be on it (`archive` always files into the account's
 Archive). Read can be **live** or **cache-only**. Optionally a token can seal
@@ -569,7 +572,7 @@ so for a cache-only token without it, `message` answers `404 not_cached`.
 Message bodies return as text (`has_html` reports an HTML part; raw HTML is
 never returned) plus attachment metadata; reading never marks a message read.
 
-`organize` takes `{"action":"mark_read|mark_unread|archive|move","folder":"INBOX",
+`read:organize` (the `apiOrganize` route) takes `{"action":"mark_read|mark_unread|archive|move","folder":"INBOX",
 "uids":[1,2],"destination":"Clients"}` (destination only for `move`; it must
 already exist and be on the allowlist, and Trash or Spam answer
 `403 destination_is_trash` / `destination_is_spam`). The returned `count` is
@@ -765,7 +768,8 @@ suite skips gracefully when no credentials are provided.
 - Session hardening: HTTP-only, SameSite=Strict, secure flag over HTTPS,
   strict mode, and IP binding
 - Login brute-force rate limiting with a sliding window
-- API tokens are scoped and expiring, created in Settings with password
+- API tokens are scoped and expiring (unless you explicitly pick *Never
+  expire*), created in Settings with password
   re-auth and shown once; the server stores only each token's hash and its
   credential encrypted under a key derived from the token secret, so the
   database alone decrypts nothing. Token + database together do — use a

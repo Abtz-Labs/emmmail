@@ -130,3 +130,17 @@ new row placed next to the others gets one with no extra CSS. A select in a row 
 The text column is `flex:0 1 32rem`, so every description wraps at the same measure and the
 controls line up as a second column. A row with more than one control (Remote images:
 *Trusted senders* + the switch) wraps them in `.settings-control`.
+
+The API tokens card follows the same rule: every scope and option is a switch row
+(`api_token_switch_row()`), grouped in a `.form-group.api-switches`. Radios are
+`label.radio-option` with the input first, drawn like `.mail-pick` (`appearance:none`, a px
+`::before` dot), because `.form-group input` would stretch a bare one. The identity fields
+sit between the two radios, right under the one they belong to, in a grey
+`.api-identity-fields` box indented to the radio text, and hide through
+`form:has(...[value="session"]:checked)`, with no JS: a session token posts them
+empty and the server ignores them. Group headings are `h3.settings-h3`. A scope's own fields
+(send, folder allowlist) are a `.settings-subform` right under its switch, shown by a
+`form:has(...[value="send:invoice"]:checked)` rule, and the row after such a block gets its
+divider back from `.settings-subform + .settings-toggle`. Short fields pair up in `.form-row2`.
+Boxed notes are `.settings-callout`, and a lone right-hand
+button is `.form-actions.form-actions-end`; the token form drops the actions divider.
