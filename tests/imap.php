@@ -677,6 +677,27 @@ assert_eq(0, count(cmds()), 'page 2 inside the window is also free');
 assert_eq(1025, $d2['emails'][0]['uid'], 'page 2 starts where page 1 ended');
 assert_eq(20, count($d2['emails']), 'page 2 is full');
 
+// The listing says what it was rendered from, and whether the sidebar counters
+// have seen the server more recently than the cache has.
+group('folder_view_data() fingerprint and counters ahead');
+
+$d = folder_view_data($counting, $V, 'INBOX', 1, 20, ['now' => 1700000030]);
+assert_eq(cache_list_rev($V, 'INBOX'), $d['rev'] ?? null, 'the render carries the cache fingerprint');
+$vState = db_get_folder_state($V, 'INBOX');
+db_set_folder_counts($V, 'INBOX', $vState['unseen'], $vState['total'], (int)$vState['last_sync_ts'] + 30);
+$d = folder_view_data($counting, $V, 'INBOX', 1, 20, ['now' => 1700000040]);
+assert_eq(false, $d['behind'] ?? null, 'counters that agree with the cache are not ahead');
+db_set_folder_counts($V, 'INBOX', (int)$vState['unseen'] + 2, (int)$vState['total'] + 2, (int)$vState['last_sync_ts'] + 30);
+$calls = 0;
+$d = folder_view_data($counting, $V, 'INBOX', 1, 20, ['now' => 1700000050]);
+assert_eq(true, $d['behind'] ?? null, 'a later sweep that saw more mail is ahead of the cache');
+assert_eq(0, $calls, 'and saying so costs no connection: the client syncs after paint');
+// A read in this app bumps the counter without a server check: not "ahead".
+db_set_folder_counts($V, 'INBOX', (int)$vState['unseen'] - 1, $vState['total'], (int)$vState['last_sync_ts']);
+$d = folder_view_data($counting, $V, 'INBOX', 1, 20, ['now' => 1700000060]);
+assert_eq(false, $d['behind'] ?? null, 'counters not checked since the sync are not evidence');
+db_set_folder_counts($V, 'INBOX', $vState['unseen'], $vState['total'], (int)$vState['last_sync_ts']);
+
 // An empty folder is not a cold cache. Drafts is usually empty, and if "no rows"
 // is read as "nothing cached" then every single visit pays a full connect and
 // sync while the inbox renders instantly. The folder_state row is the authority.

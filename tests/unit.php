@@ -1637,6 +1637,41 @@ $msg = function (int $uid, int $ts, array $over = []) {
     ], $over);
 };
 
+// --- the listing fingerprint ---
+// The client swaps its list when this differs from the one it rendered, so it
+// must move on every write a list shows, whoever made it, and on nothing else.
+if (function_exists('cache_list_rev')) {
+    $rv = 'rev@example.com';
+    $emptyRev = cache_list_rev($rv, 'INBOX');
+    assert_true(is_string($emptyRev) && $emptyRev !== '', 'an empty folder has a fingerprint');
+    assert_eq($emptyRev, cache_list_rev($rv, 'INBOX'), 'and it is stable');
+    db_upsert_messages($rv, 'INBOX', [$msg(10, 1700000000), $msg(11, 1700000100)]);
+    $r1 = cache_list_rev($rv, 'INBOX');
+    assert_true($r1 !== $emptyRev, 'an arrival changes it');
+    assert_eq($r1, cache_list_rev($rv, 'INBOX'), 'an unchanged cache keeps it');
+    assert_eq($emptyRev, cache_list_rev($rv, 'Archive'), 'another folder has its own');
+    assert_eq($emptyRev, cache_list_rev('other@example.com', 'INBOX'), 'and another account');
+    $seen = [$r1 => true];
+    $step = function (string $what, callable $write) use ($rv, &$seen) {
+        $write();
+        $r = cache_list_rev($rv, 'INBOX');
+        assert_true(!isset($seen[$r]), $what . ' changes it');
+        $seen[$r] = true;
+    };
+    $step('marking unread', fn() => db_set_message_flags($rv, 'INBOX', 10, ['unread' => true]));
+    $step('starring', fn() => db_set_message_flags($rv, 'INBOX', 10, ['flagged' => true]));
+    $step('answering', fn() => db_set_message_flags($rv, 'INBOX', 11, ['answered' => true]));
+    $step('the attachment backfill', fn() => db_set_has_attachment($rv, 'INBOX', [11 => true]));
+    $step('an expunge', fn() => db_delete_messages($rv, 'INBOX', [10]));
+    // One out, one in: the row count is the same, the list is not.
+    $step('a swap of one row for a newer one', function () use ($rv, $msg) {
+        db_delete_messages($rv, 'INBOX', [11]);
+        db_upsert_messages($rv, 'INBOX', [$msg(12, 1700000200)]);
+    });
+} else {
+    failTest('cache_list_rev() exists');
+}
+
 // --- upsert + list ---
 assert_eq(3, db_upsert_messages($cu, 'INBOX', [
     $msg(101, 1700000100),
@@ -2651,6 +2686,13 @@ assert_contains('<div class="sync" data-folder="INBOX" data-sync-stale="1">', $s
     'an old stamp ships data-sync-stale');
 $freshChip = view_mailbox($chipFixture(time()));
 assert_not_contains('data-sync-stale', $freshChip, 'a fresh stamp does not');
+$behindChip = view_mailbox(['behind' => true] + $chipFixture(time()));
+assert_contains('data-sync-stale="1"', $behindChip,
+    'a recent sync whose counters the sweep has since overtaken is stale too');
+$revChip = view_mailbox(['rev' => 'a"b'] + $chipFixture(time()));
+assert_contains('<div class="sync" data-folder="INBOX" data-rev="a&quot;b">', $revChip,
+    'the chip carries the fingerprint it was rendered from, escaped');
+assert_not_contains('data-rev', $freshChip, 'a listing without one (search) carries none');
 
 // ---------------------------------------------------- folder ordering -------+
 group('MailImap folder ordering');
@@ -2929,7 +2971,7 @@ assert_contains('var syncStale = false;', $js, 'js: one stale mark for the page'
 assert_contains('var POLL_IDLE_STOP_SECONDS', $js, 'js: the idle stop is declared');
 // A sync refresh is not a navigation: it may run while the reader is scrolled,
 // and keeps their place instead of deferring until they scroll back to the top.
-assert_contains('loadMailbox(target, { keepScroll: true })', $js, 'js: a sync refresh keeps the scroll position');
+assert_contains("loadMailbox(target, {\n      keepScroll: true,", $js, 'js: a sync refresh keeps the scroll position');
 assert_contains('var anchor = null;', $js, 'js: a sync refresh anchors the visible row');
 assert_contains('keepY + delta', $js, 'js: a sync refresh restores the anchored offset');
 assert_not_contains("if ((win.scrollY || 0) !== 0) return false;", $js, 'js: scroll offset no longer blocks a sync refresh');
@@ -7195,6 +7237,12 @@ assert_contains('storage_cache_reason($probed, $hadConnection)', $cfSettings,
 $cfSync = $fnBody($cfSrc, 'handle_sync');
 assert_contains('if ($conn && db_get_folder_list($me, FOLDER_LIST_TTL_SECONDS) === null)', $cfSync,
     'the poll refreshes a stale folder list, only on a connection it already opened');
+assert_contains("'rev'      => cache_list_rev(\$me, \$folder),", $cfSync,
+    'the poll answers the open folder\'s fingerprint, so a cache someone else filled still refreshes the list');
+assert_contains("'rev'            => \$data['rev'] ?? null,", $fnBody($cfSrc, 'folder_listing_view_data'),
+    'the listing hands the fingerprint to the view');
+assert_contains("'behind'         => !empty(\$data['behind']),", $fnBody($cfSrc, 'folder_listing_view_data'),
+    'and whether the counters are ahead of the cache');
 assert_contains('cached_folder_list((string)current_user())', $fnBody($cfSrc, 'detect_folder_map'),
     'onboarding detection answers from the cached folder list before connecting');
 
@@ -7228,7 +7276,7 @@ assert_eq('Archive', MailImap::findArchiveFolderIn($roleFolders), 'archive role 
 assert_eq('Mail/Old', MailImap::findArchiveFolderIn($roleFolders, ['archive' => 'Mail/Old']),
     'a mapped folder that is listed wins over name matching');
 
-// --------------------------------------- scoped API tokens: send:invoice -+
+// --------------------------------------- scoped API tokens: send -+
 group('api tokens: format, hashing, sealing');
 
 if (function_exists('api_token_generate') && function_exists('api_token_parse')) {
@@ -7287,7 +7335,7 @@ $apiCtx = [
 ];
 $apiCreateBase = [
     'label' => 'Invoice sender',
-    'scopes' => ['send:invoice'],
+    'scopes' => ['send'],
     'expiry_days' => 90,
     'credential_source' => 'identity',
     'identity_username' => 'billing_identity@example.com',
@@ -7299,7 +7347,7 @@ $apiCreateBase = [
 if (function_exists('api_token_validate_creation')) {
     $v = api_token_validate_creation($apiCreateBase, $apiCtx);
     assert_true($v['ok'], 'a well-formed send token validates: ' . implode('; ', $v['errors'] ?? []));
-    assert_eq(['send:invoice'], $v['scopes'], 'scopes survive validation');
+    assert_eq(['send'], $v['scopes'], 'scopes survive validation');
     assert_eq(2000000000 + 90 * 86400, $v['expires_at'], 'expiry is now plus the chosen days');
     $never = api_token_validate_creation(array_merge($apiCreateBase, ['expiry_days' => 'never']), $apiCtx);
     assert_true($never['ok'], 'never expire is an explicit choice: ' . implode('; ', $never['errors'] ?? []));
@@ -7314,7 +7362,7 @@ if (function_exists('api_token_validate_creation')) {
         'label with controls' => ['label' => "x\r\ny"],
         'no scopes' => ['scopes' => []],
         'unknown scope' => ['scopes' => ['admin']],
-        'a scope this build does not offer' => ['scopes' => ['send:invoice', 'admin:all']],
+        'a scope this build does not offer' => ['scopes' => ['send', 'admin:all']],
         'expiry not offered' => ['expiry_days' => 7],
         'expiry missing (zero is not the never choice)' => ['expiry_days' => 0],
         'unknown credential source' => ['credential_source' => 'env'],
@@ -7366,12 +7414,12 @@ $apiMakeToken = function (array $scopes, array $constraints, int $expiresAt) use
     return [$gen, $row];
 };
 if (function_exists('db_api_token_create') && function_exists('api_token_authenticate')) {
-    [$sendGen] = $apiMakeToken(['send:invoice'],
+    [$sendGen] = $apiMakeToken(['send'],
         ['send' => ['from' => 'billing@example.com', 'from_name' => '',
                     'allowlist' => ['client@example.org'], 'daily_limit' => 5,
                     'max_attachment_bytes' => 5242880, 'sent_folder' => '']],
         $apiTestNow + 86400);
-    $auth = api_token_authenticate('Bearer ' . $sendGen['token'], 'send:invoice', $apiTestNow + 10);
+    $auth = api_token_authenticate('Bearer ' . $sendGen['token'], 'send', $apiTestNow + 10);
     assert_true($auth['ok'], 'a valid send token authenticates for send');
     assert_eq('placeholder-password', $auth['credential']['password'] ?? null,
         'the credential is decrypted in memory from the token');
@@ -7389,14 +7437,14 @@ if (function_exists('db_api_token_create') && function_exists('api_token_authent
 
     [$readGen] = $apiMakeToken(['read'], ['read' => ['live' => false, 'folders' => []]],
         $apiTestNow + 86400);
-    assert_eq(403, api_token_authenticate('Bearer ' . $readGen['token'], 'send:invoice', $apiTestNow + 20)['status'],
+    assert_eq(403, api_token_authenticate('Bearer ' . $readGen['token'], 'send', $apiTestNow + 20)['status'],
         'a read token cannot send');
     assert_true(api_token_authenticate('bearer ' . $readGen['token'], 'read', $apiTestNow + 20)['ok'],
         'the Bearer scheme is case-insensitive');
 
     $wrong = api_token_generate();
     $wrongToken = 'emm_' . $sendGen['id'] . '_' . $wrong['secret'];
-    $bad = api_token_authenticate('Bearer ' . $wrongToken, 'send:invoice', $apiTestNow + 30);
+    $bad = api_token_authenticate('Bearer ' . $wrongToken, 'send', $apiTestNow + 30);
     assert_false($bad['ok'], 'a wrong secret fails');
     assert_eq(401, $bad['status'], 'a wrong secret is a generic 401');
     assert_eq(401, api_token_authenticate('', 'read', $apiTestNow + 30)['status'], 'no header is 401');
@@ -7621,7 +7669,10 @@ $apiSrc = file_get_contents(__DIR__ . '/../index.php');
 assert_not_contains('EMMMAIL_API_SEND', $apiSrc,
     'the env-password design is gone: no EMMMAIL_API_SEND_* anywhere');
 assert_true(in_array('apiSend', api_routes(), true), 'apiSend is a token route');
-assert_true(in_array('send:invoice', api_scopes(), true), 'send:invoice is a scope');
+assert_true(in_array('send', api_scopes(), true), 'send is a scope');
+assert_false(in_array('send:invoice', api_scopes(), true), 'the scope names the ability, not the content');
+assert_contains('Send email (one fixed From, allowlisted recipients, a daily limit, PDF attachments only)',
+    view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => []]), 'and its description says what bounds it');
 assert_contains("if (!\$isWorkerCli && !in_array(\$_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();",
     $apiSrc, 'token routes and the CLI worker take no session (one route list, read by the bootstrap)');
 assert_contains("if (!in_array(\$_GET['page'] ?? '', api_routes(), true)) {\n  csrf_page_token();", $apiSrc,
@@ -7693,7 +7744,7 @@ assert_true((bool)preg_match('#<div class="settings-callout">\s*<div class="sett
 assert_true(strpos($card, 'Best practices') < strpos($card, 'name="token_label"'),
     'and the callout comes before the Label field');
 assert_not_contains('style="display:block"', $card, 'no inline-styled checkbox or radio labels are left');
-foreach (['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'] as $scope) {
+foreach (['send', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'] as $scope) {
   assert_true((bool)preg_match('#<code>' . preg_quote($scope, '#') . '</code>.*?</div>\s*</div>\s*'
       . '<label class="switch"><input type="checkbox" class="api-scope" id="[^"]+" name="token_scopes\[\]" value="'
       . preg_quote($scope, '#') . '"><span class="switch-track"></span></label>#s', $card),
@@ -7760,25 +7811,25 @@ assert_contains('.api-identity-fields {', $apiCss, 'the identity fields are a bo
 assert_contains('.settings-h3 {', $apiCss, 'the h3 headings are styled');
 
 // The scope's own fields sit right under its switch and show only while it is on.
-assert_true((bool)preg_match('#value="send:invoice"><span class="switch-track"></span></label></div>\s*'
+assert_true((bool)preg_match('#value="send"><span class="switch-track"></span></label></div>\s*'
     . '<div class="settings-subform api-send-fields">.*?name="send_from".*?name="send_from_name".*?name="send_to_allowlist"'
     . '.*?<div class="form-row2">\s*<div class="form-group">.*?name="send_daily_limit".*?</div>\s*'
     . '<div class="form-group">.*?name="send_max_attachment_mb".*?</div>\s*</div>\s*</div>\s*<div class="settings-toggle">#s',
-    $card), 'the send fields sit under the send:invoice switch, limit and cap side by side');
+    $card), 'the send fields sit under the send switch, limit and cap side by side');
 assert_true((bool)preg_match('#value="read"><span class="switch-track"></span></label></div>\s*'
     . '<div class="settings-toggle">.*?value="read:organize"><span class="switch-track"></span></label></div>\s*'
     . '<div class="settings-subform api-folder-fields">.*?name="read_folders".*?</div>\s*</div>\s*'
     . '<div class="settings-toggle">.*?value="read:attachments">#s',
     $card), 'read:organize sits right under read, then the shared folder allowlist, then read:attachments');
 assert_not_contains('value="organize"', $card, 'the old organize scope is gone');
-assert_eq(['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'], api_scopes(),
+assert_eq(['send', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'], api_scopes(),
     'organize is now read:organize');
 assert_eq(1, substr_count($card, 'name="send_from"'), 'the send fields appear once');
 assert_eq(1, substr_count($card, 'name="read_folders"'), 'the folder allowlist appears once');
 assert_contains('.api-tokens-card .api-send-fields, .api-tokens-card .api-folder-fields { display:none; }', $apiCss,
     'scope fields are hidden by default');
-assert_contains('.api-tokens-card form:has(input[name="token_scopes[]"][value="send:invoice"]:checked) .api-send-fields { display:block; }',
-    $apiCss, 'and the send fields show while send:invoice is on');
+assert_contains('.api-tokens-card form:has(input[name="token_scopes[]"][value="send"]:checked) .api-send-fields { display:block; }',
+    $apiCss, 'and the send fields show while send is on');
 assert_contains('.api-tokens-card form:has(input[name="token_scopes[]"][value="read"]:checked) .api-folder-fields { display:block; }',
     $apiCss, 'the folder allowlist shows while read is on (every read:* scope needs read)');
 assert_contains('.form-row2 {', $apiCss, 'the two-column row is styled');
@@ -7798,14 +7849,14 @@ assert_not_contains('1970', $neverList, 'not a 1970 date');
 group('api tokens: the token list, the collapsible create panel, the new-token modal');
 
 $tokRow = fn(array $over) => $over + [
-  'id' => 'abc', 'label' => 'Billing', 'scopes' => ['send:invoice', 'read'], 'mail_username' => 'me@example.com',
+  'id' => 'abc', 'label' => 'Billing', 'scopes' => ['send', 'read'], 'mail_username' => 'me@example.com',
   'created_at' => 1700000000, 'expires_at' => 0, 'last_used_at' => null, 'revoked_at' => null,
 ];
 $cardOne = view_api_tokens_card(['csrf' => 'tok', 'identities' => [], 'api_tokens' => [$tokRow([])]]);
 assert_true((bool)preg_match('#<div class="api-token-list"><div class="api-token-row"><div class="api-token-info">'
     . '<div class="api-token-head"><strong>Billing</strong> <span class="api-token-status is-active">Active</span>'
     . ' <span class="api-token-sep">&bull;</span> Signs in as me@example.com</div>'
-    . '<div class="api-token-detail">Scopes: <code>send:invoice</code>, <code>read</code></div>'
+    . '<div class="api-token-detail">Scopes: <code>send</code>, <code>read</code></div>'
     . '<div class="api-token-detail">Created on ' . date('Y-m-d', 1700000000)
     . ' <span class="api-token-sep">&bull;</span> Never expires <span class="api-token-sep">&bull;</span> Never used</div>'
     . '</div><div class="api-token-action"><button type="button" class="btn btn-pill btn-danger-soft api-token-revoke" '
@@ -7875,7 +7926,7 @@ assert_contains("\$('.api-token-new-dialog').each(", $tokJs, 'the new-token moda
 // A refused create keeps what was typed (never the passwords).
 if (function_exists('api_token_form_keep')) {
   $kept = api_token_form_keep([
-    'token_label' => 'Billing', 'token_scopes' => ['send:invoice', 'read'], 'token_expiry_days' => '180',
+    'token_label' => 'Billing', 'token_scopes' => ['send', 'read'], 'token_expiry_days' => '180',
     'credential_source' => 'session', 'identity_username' => 'id@example.com', 'identity_password' => 'secret1',
     'current_password' => 'secret2', 'send_from' => 'me@example.com', 'send_from_name' => 'Billing',
     'send_to_allowlist' => "a@example.org", 'send_daily_limit' => '7', 'send_max_attachment_mb' => '3',
@@ -7884,19 +7935,19 @@ if (function_exists('api_token_form_keep')) {
   assert_false(array_key_exists('identity_password', $kept), 'the identity password is not kept');
   assert_false(array_key_exists('current_password', $kept), 'the current password is not kept');
   assert_false(array_key_exists('csrf_token', $kept), 'nothing outside the form fields is kept');
-  assert_eq(['send:invoice', 'read'], $kept['token_scopes'], 'the scopes are kept');
+  assert_eq(['send', 'read'], $kept['token_scopes'], 'the scopes are kept');
   assert_true($kept['read_live'] && $kept['include_body_key'] && !$kept['sync_allow_force'], 'the options are kept as booleans');
   assert_eq([], api_token_form_keep(['token_scopes' => 'not-an-array'])['token_scopes'], 'a non-array scopes field keeps none');
   $refilled = view_api_tokens_card(['csrf' => 'tok', 'identities' => [
     ['address' => 'me@example.com', 'name' => 'Me'], ['address' => 'billing@example.com', 'name' => 'Billing'],
   ], 'api_token_form' => api_token_form_keep([
-    'token_label' => 'Bill <x>', 'token_scopes' => ['send:invoice', 'read'], 'token_expiry_days' => 'never',
+    'token_label' => 'Bill <x>', 'token_scopes' => ['send', 'read'], 'token_expiry_days' => 'never',
     'credential_source' => 'session', 'identity_username' => 'id@example.com', 'send_from' => 'billing@example.com',
     'send_from_name' => 'Billing', 'send_to_allowlist' => "a@example.org", 'send_daily_limit' => '7',
     'send_max_attachment_mb' => '3', 'read_folders' => 'INBOX', 'sync_allow_force' => '1',
   ])]);
   assert_contains('name="token_label" maxlength="80" value="Bill &lt;x&gt;"', $refilled, 'the label is refilled, escaped');
-  assert_contains('value="send:invoice" checked>', $refilled, 'a kept scope is switched on');
+  assert_contains('value="send" checked>', $refilled, 'a kept scope is switched on');
   assert_contains('value="read" checked>', $refilled, 'every kept scope is');
   assert_not_contains('value="sync" checked>', $refilled, 'and the others stay off');
   assert_contains('<option value="never" selected>', $refilled, 'the expiry is kept');

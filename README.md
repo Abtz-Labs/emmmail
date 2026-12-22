@@ -27,8 +27,8 @@ That's the whole stack.
 - Folders ordered sensibly: Inbox, Drafts, Sent, Spam, Archive | Trash | others
 - Compose, send (SMTP), reply, reply all, and forward, with attachments
 - Scoped API tokens (Settings → API tokens): one expiring token per scope —
-  send an invoice (fixed From, recipient allowlist, PDF only, idempotency
-  keys), run an optional sync worker from your own crontab, or let an
+  send email (fixed From, recipient allowlist, a daily limit, PDF attachments
+  only, idempotency keys), run an optional sync worker from your own crontab, or let an
   assistant read/organize/draft. The server stores no usable credential: each
   token seals its identity password under a key derived from the token itself
 - Markdown composer that formats as you type (see [Composer](#composer)); the
@@ -359,10 +359,13 @@ Stop the server:
 just stop
 ```
 
+`just start` runs four server workers (`PHP_CLI_SERVER_WORKERS=4`), so a background sync
+doesn't hold up the next click. Set `PHP_CLI_SERVER_WORKERS` in `.env` to change it.
+
 Or run PHP's built-in server directly:
 
 ```
-php -S localhost:2525 index.php
+PHP_CLI_SERVER_WORKERS=4 php -S localhost:2525 index.php
 ```
 
 ## Configuration
@@ -463,7 +466,7 @@ audited by token/action/result — the audit log has no column that could hold
 a subject, recipient or body (the send ledger below keeps the recipient of
 each idempotency key, which is what it exists to check).
 
-#### send:invoice — `POST ?page=apiSend`
+#### send — `POST ?page=apiSend`
 
 The From is fixed at creation (your address or a saved send-as address),
 recipients must be on the allowlist (1–10 addresses), there is no Cc/Bcc, the
@@ -507,7 +510,7 @@ several. Constraints are set at creation, not per request.
 
 | Scope | Route | What it can do |
 |-------|-------|----------------|
-| `send:invoice` | `POST ?page=apiSend` | See above |
+| `send` | `POST ?page=apiSend` | See above |
 | `sync` | `POST ?page=apiSync` | One worker sync pass (INBOX + Sent + counts); answers counts/status only, never content |
 | `read` | `GET ?page=apiRead&action=folders\|list\|search\|message` | Assistant read: cache-first, freshness reported, text bodies only |
 | `read:organize` | `POST ?page=apiOrganize` | Mark read/unread, archive, move to an existing folder — never delete, never into Trash or Spam; needs `read` |

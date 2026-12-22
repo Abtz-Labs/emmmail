@@ -3603,7 +3603,9 @@ async function main() {
       clock.restore();
     }
 
-    // c) the keyboard cursor counts as work in progress.
+    // c) the keyboard cursor no longer blocks a refresh: a j/k reader always has
+    // one, so blocking on it meant their list never refreshed at all. The swap
+    // keeps the cursor on the same message instead (S65e).
     {
       const doc = makeDoc(); buildPollPage(doc, 'INBOX', 60);
       const list = doc.createElement('div'); list.className = 'mail-list';
@@ -3622,10 +3624,8 @@ async function main() {
       boot(doc, win, () => syncReply({ body: { ok: true, synced: 'Just now', changed: ++step === 1 ? 1 : 0, arrivals: 0 } }), calls);
       doc.dispatch('keydown', { key: 'j' });
       await clock.tick(60000);
-      eq('S63 a keyboard cursor defers the refresh', win._hrefs, before);
-      doc.dispatch('keydown', { key: 'Escape' });
-      await clock.tick(60000);
-      eq('S63 and the next tick gets it', win._hrefs, before + 1);
+      eq('S63 a keyboard cursor does not defer the refresh', calls[1] && calls[1].url, '?page=folder&folder=INBOX&ajax=1');
+      eq('S63 (the stub cannot swap, so it reloads)', win._hrefs, before + 1);
       clock.restore();
     }
 
@@ -3667,6 +3667,197 @@ async function main() {
       eq('S63 and is never reloaded', win._hrefs, before);
       await clock.tick(60000);
       eq('S63 nor on a later tick', win._hrefs, before);
+      clock.restore();
+    }
+  }
+
+  // S65 — the open listing follows the cache, whoever filled it, and a folder
+  // opened in place syncs at once when it is stale. These swaps really
+  // complete: swapPage() gives the old section a parent that can replace it,
+  // and hands loadMailbox() a prepared section for each partial it fetches.
+  {
+    function swapSection(doc, folder, o) {
+      o = o || {};
+      const s = doc.createElement('section'); s.className = 'mailbox';
+      const chip = doc.createElement('div'); chip.className = 'sync';
+      chip.setAttribute('data-folder', folder);
+      if (o.rev !== undefined) chip.setAttribute('data-rev', o.rev);
+      if (o.stale) chip.setAttribute('data-sync-stale', '1');
+      const btn = doc.createElement('button'); btn.className = 'sync-btn';
+      const label = doc.createElement('span'); label.className = 'sync-text';
+      chip.appendChild(btn); chip.appendChild(label); s.appendChild(chip);
+      const list = doc.createElement('div'); list.className = 'mail-list'; s.appendChild(list);
+      for (const uid of (o.uids || [])) {
+        const row = doc.createElement('div'); row.className = 'mail';
+        row.setAttribute('data-uid', String(uid));
+        const a = doc.createElement('a'); a.className = 'mail-main';
+        a.setAttribute('href', '?page=read&uid=' + uid + '&folder=' + folder);
+        row.appendChild(a); list.appendChild(row);
+      }
+      return s;
+    }
+    function swapPage(folder, o) {
+      const doc = makeDoc(); buildMeta(doc); buildTopbar(doc, 60);
+      const toasts = doc.createElement('div'); toasts.className = 'toast-container'; doc.add(toasts);
+      const side = doc.createElement('div'); side.className = 'sidebar';
+      const links = {};
+      for (const name of ['INBOX', 'Archive']) {
+        const li = doc.createElement('li');
+        const a = doc.createElement('a'); a.className = 'folder-link';
+        a.setAttribute('href', '?page=folder&folder=' + name);
+        li.appendChild(a); side.appendChild(li); links[name] = a;
+      }
+      doc.add(side);
+      const drop = n => { const i = doc._all.indexOf(n); if (i >= 0) doc._all.splice(i, 1); n.children.forEach(drop); };
+      const root = doc.createElement('main');
+      root.replaceChild = function (n, old) {
+        this.children[this.children.indexOf(old)] = n;
+        n.parentNode = this; old.parentNode = null;
+        drop(old); register(n);
+        return old;
+      };
+      root.appendChild(swapSection(doc, folder, o));
+      doc.add(root);
+      const fresh = [];
+      const realCreate = doc.createElement;
+      doc.createElement = function (tag) {
+        const el = realCreate.call(this, tag);
+        if (tag === 'div') {
+          const q = el.querySelector;
+          el.querySelector = sel => (sel === '.mailbox' && fresh.length) ? fresh.shift() : q.call(el, sel);
+        }
+        return el;
+      };
+      const win = makeWin();
+      win.location.href = '?page=folder&folder=' + folder;
+      return { doc, win, links, fresh, section: (f, oo) => swapSection(doc, f, oo) };
+    }
+    const partial = { ok: true, json: () => Promise.resolve({ ok: true, html: '<section class="mailbox"></section>', title: 'x' }) };
+    const ajaxCount = calls => calls.filter(c => c.url.indexOf('ajax=1') !== -1).length;
+    const syncCalls = calls => calls.filter(c => c.url === '?page=sync');
+
+    // a) a cache someone else changed: the poll itself changed nothing, but the
+    // fingerprint moved, so the list swaps. Then it matches, and stays put.
+    {
+      const p = swapPage('INBOX', { rev: 'r1' });
+      const calls = [];
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial
+        : syncReply({ body: { ok: true, synced: 'Just now', changed: 0, arrivals: 0, rev: 'r2' } }), calls);
+      p.fresh.push(p.section('INBOX', { rev: 'r2' }));
+      await clock.tick(60000);
+      eq('S65a a moved fingerprint swaps the list', ajaxCount(calls), 1);
+      eq('S65a and the new chip carries the new one', p.doc.querySelector('.sync').getAttribute('data-rev'), 'r2');
+      await clock.tick(60000);
+      eq('S65a an equal fingerprint swaps nothing more', ajaxCount(calls), 1);
+      clock.restore();
+    }
+    // b) an equal fingerprint, and a chip without one (a search page), never swap.
+    for (const [name, rev] of [['an equal fingerprint', 'r1'], ['a chip without one', undefined]]) {
+      const p = swapPage('INBOX', rev === undefined ? {} : { rev });
+      const calls = [];
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial
+        : syncReply({ body: { ok: true, synced: 'Just now', changed: 0, arrivals: 0, rev: rev === undefined ? 'zz' : 'r1' } }), calls);
+      await clock.tick(60000);
+      eq('S65b ' + name + ' does not swap', ajaxCount(calls), 0);
+      clock.restore();
+    }
+
+    // c) a folder opened in place onto a stale chip syncs it at once, and the
+    // period restarts from there. A fresh one waits for the tick.
+    {
+      const p = swapPage('INBOX', { rev: 'r1' });
+      const calls = [];
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial : syncReply(), calls);
+      p.fresh.push(p.section('Archive', { rev: 'a1', stale: true }));
+      p.links.Archive.dispatch('click', p.links.Archive, { button: 0 });
+      await settle(); await settle();
+      eq('S65c the stale folder syncs without waiting', syncCalls(calls).length, 1);
+      ok('S65c and names it', syncCalls(calls)[0] && syncCalls(calls)[0].body.indexOf('folder=Archive') !== -1);
+      eq('S65c the chip says so', p.doc.querySelector('.sync').getAttribute('data-folder'), 'Archive');
+      await clock.tick(59000);
+      eq('S65c the period restarts from that sync', syncCalls(calls).length, 1);
+      await clock.tick(1000);
+      eq('S65c and the chain carries on', syncCalls(calls).length, 2);
+      clock.restore();
+    }
+    {
+      const p = swapPage('INBOX', { rev: 'r1' });
+      const calls = [];
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial : syncReply(), calls);
+      p.fresh.push(p.section('Archive', { rev: 'a1' }));
+      p.links.Archive.dispatch('click', p.links.Archive, { button: 0 });
+      await settle(); await settle();
+      eq('S65c a fresh folder costs no extra sync', syncCalls(calls).length, 0);
+      clock.restore();
+    }
+
+    // d) a sync still out for the folder the user left: its answer is dropped
+    // for the new folder (S63d), so the new folder's sync goes right after it.
+    {
+      const p = swapPage('INBOX', { rev: 'r1' });
+      const calls = [];
+      let gate = null;
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => {
+        if (url.indexOf('ajax=1') !== -1) return partial;
+        if (gate === null) return new Promise(res => { gate = () => res(syncReply()); });
+        return syncReply();
+      }, calls);
+      await clock.tick(60000);
+      eq('S65d a tick is in flight', syncCalls(calls).length, 1);
+      p.fresh.push(p.section('Archive', { rev: 'a1', stale: true }));
+      p.links.Archive.dispatch('click', p.links.Archive, { button: 0 });
+      await settle(); await settle();
+      eq('S65d nothing is sent over it', syncCalls(calls).length, 1);
+      gate(); await settle(); await settle(); await settle();
+      eq('S65d the stale folder syncs once it lands', syncCalls(calls).length, 2);
+      ok('S65d by name', syncCalls(calls)[1].body.indexOf('folder=Archive') !== -1);
+      clock.restore();
+    }
+
+    // e) the keyboard cursor stays on the same message across a sync swap, even
+    // when new mail lands above it, and keeps working afterwards.
+    {
+      const p = swapPage('INBOX', { rev: 'r1', uids: [5, 4, 3] });
+      const calls = [];
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial
+        : syncReply({ body: { ok: true, synced: 'Just now', changed: 1, arrivals: 1, rev: 'r2' } }), calls);
+      p.doc.dispatch('keydown', { key: 'j' });
+      p.doc.dispatch('keydown', { key: 'j' });
+      eq('S65e the cursor is on the second row', p.doc.querySelector('.mail.cursor').getAttribute('data-uid'), '4');
+      p.fresh.push(p.section('INBOX', { rev: 'r2', uids: [6, 5, 4, 3] }));
+      await clock.tick(60000);
+      eq('S65e the list was swapped', p.doc.querySelectorAll('.mail[data-uid]').length, 4);
+      eq('S65e the cursor is still on the same message', p.doc.querySelector('.mail.cursor').getAttribute('data-uid'), '4');
+      p.doc.dispatch('keydown', { key: 'j' });
+      eq('S65e and j moves on from it', p.doc.querySelector('.mail.cursor').getAttribute('data-uid'), '3');
+      clock.restore();
+    }
+
+    // f) a deferred swap lands seconds after the blocker clears, not a whole
+    // period later, and asks the server nothing more to do it.
+    {
+      const p = swapPage('INBOX', { rev: 'r1' });
+      const g = p.doc.createElement('dialog'); g.setAttribute('open', ''); p.doc.add(g);
+      const calls = [];
+      let step = 0;
+      const clock = fakeTimers(p.win);
+      boot(p.doc, p.win, url => url.indexOf('ajax=1') !== -1 ? partial
+        : syncReply({ body: { ok: true, synced: 'Just now', changed: ++step === 1 ? 1 : 0, arrivals: 0 } }), calls);
+      await clock.tick(60000);
+      eq('S65f an open dialog defers the swap', ajaxCount(calls), 0);
+      await clock.tick(10000);
+      eq('S65f and keeps deferring while it is open', ajaxCount(calls), 0);
+      g.removeAttribute('open');
+      p.fresh.push(p.section('INBOX', { rev: 'r2' }));
+      await clock.tick(3000);
+      eq('S65f closing it lets the swap land within seconds', ajaxCount(calls), 1);
+      eq('S65f with no extra sync', syncCalls(calls).length, 1);
       clock.restore();
     }
   }

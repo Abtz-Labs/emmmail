@@ -140,7 +140,7 @@ sit between the two radios, right under the one they belong to, in a grey
 `form:has(...[value="session"]:checked)`, with no JS: a session token posts them
 empty and the server ignores them. Group headings are `h3.settings-h3`. A scope's own fields
 (send, folder allowlist) are a `.settings-subform` right under its switch, shown by a
-`form:has(...[value="send:invoice"]:checked)` rule, and the row after such a block gets its
+`form:has(...[value="send"]:checked)` rule, and the row after such a block gets its
 divider back from `.settings-subform + .settings-toggle`. Short fields pair up in `.form-row2`.
 Boxed notes are `.settings-callout`, and a lone right-hand
 button is `.form-actions.form-actions-end`; the token form drops the actions divider.

@@ -2509,6 +2509,29 @@ function db_count_messages(string $email, string $folder): int
   }
 }
 
+// A fingerprint of everything a listing shows from a folder's cached rows:
+// which uids, and their flags. The listing ships it on its sync chip and the
+// poll answers it, so the client refreshes whenever the cache moved -- not only
+// when its own poll moved it. A worker, another tab or the reader's poll fills
+// the same cache, and each of those used to report changed: 0 here. Weighting
+// by uid keeps a swap (one row out, a newer one in) from cancelling out.
+function cache_list_rev(string $email, string $folder): string
+{
+  $pdo = db_open();
+  if (!$pdo) return '';
+  try {
+    $stmt = $pdo->prepare('SELECT COUNT(*), COALESCE(MAX(uid), 0), COALESCE(SUM(uid), 0),
+        COALESCE(SUM(uid * unread), 0), COALESCE(SUM(uid * flagged), 0),
+        COALESCE(SUM(uid * answered), 0), COALESCE(SUM(uid * deleted), 0),
+        COALESCE(SUM(uid * has_attachment), 0)
+      FROM messages WHERE user_email = ? AND folder = ?');
+    $stmt->execute([$email, $folder]);
+    return hash('crc32b', implode(':', array_map('strval', $stmt->fetch(PDO::FETCH_NUM))));
+  } catch (Throwable $e) {
+    return '';
+  }
+}
+
 // A folder that may never join a conversation. A reply-draft carries References
 // and would otherwise inflate a thread's count and be marked read by the
 // reader; Trash and Junk are excluded for the same reason.
@@ -3904,6 +3927,18 @@ function folder_view_data(callable $imapFactory, string $email, string $folder, 
     $error = $error ?? 'Mail server unavailable and nothing is cached for this folder.';
   }
 
+  // The sidebar counters are a STATUS of their own (counts_sweep()). One taken
+  // after this folder's last sync that disagrees with it means the server has
+  // moved on since these rows were cached: the chip says stale, and the client
+  // syncs straight after paint instead of a whole period later. A counter the
+  // app bumped itself (a read here) keeps its old checked_at, so it is no
+  // evidence either way.
+  $countRow = db_get_folder_counts($email)[$folder] ?? null;
+  $behind = $state !== null && $countRow !== null
+    && $countRow['checked_at'] > (int)($state['last_sync_ts'] ?? 0)
+    && ($countRow['unseen'] !== ($state['unseen'] ?? null) || $countRow['total'] !== ($state['total'] ?? null));
+  $rev = cache_list_rev($email, $folder);
+
   // Thread only a folder whose whole message set is cached. A partial window
   // would let a conversation straddle the page boundary, and paginating
   // conversations over it would double up against the flat live tail. Drafts is
@@ -3923,6 +3958,8 @@ function folder_view_data(callable $imapFactory, string $email, string $folder, 
       'source'       => 'cache',
       'threads'      => true,
       'error'        => $error,
+      'rev'          => $rev,
+      'behind'       => $behind,
     ];
   }
 
@@ -3937,6 +3974,8 @@ function folder_view_data(callable $imapFactory, string $email, string $folder, 
     'source'       => 'cache',
     'threads'      => false,
     'error'        => $error,
+    'rev'          => $rev,
+    'behind'       => $behind,
   ];
 }
 
@@ -7223,6 +7262,8 @@ function folder_listing_view_data(array $data, string $folder, string $title): a
     'folder_map'     => $folderMap,
     'search_query'   => '',
     'last_sync_ts'   => $data['last_sync_ts'],
+    'rev'            => $data['rev'] ?? null,
+    'behind'         => !empty($data['behind']),
   ];
 }
 
@@ -7892,7 +7933,7 @@ function api_routes(): array
 
 function api_scopes(): array
 {
-  return ['send:invoice', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'];
+  return ['send', 'sync', 'read', 'read:organize', 'read:attachments', 'draft'];
 }
 
 // id for lookup, secret for proof. 32 random bytes of secret, base64url.
@@ -8015,7 +8056,7 @@ function api_token_validate_creation(array $in, array $ctx): array
   }
 
   $constraints = [];
-  if (in_array('send:invoice', $scopes, true)) {
+  if (in_array('send', $scopes, true)) {
     $from = trim((string)($in['send_from'] ?? ''));
     $fromMatch = null;
     foreach ($ctx['identities'] ?? [] as $identity) {
@@ -8287,7 +8328,7 @@ function api_folder_allowed(string $folder, array $allowed): ?string
   return null;
 }
 
-// --- send:invoice ---
+// --- send ---
 
 // Validate one decoded JSON payload against the token's send constraints.
 // Pure. Unknown fields are refused outright: cc/bcc/from/reply_to are
@@ -8450,12 +8491,12 @@ function api_send_state_decision(?array $row, int $now): string
   }
 }
 
-// POST ?page=apiSend -- scope send:invoice. Order matters: auth before
+// POST ?page=apiSend -- scope send. Order matters: auth before
 // payload work, the Sent duplicate check and the ledger claim both precede
 // SMTP, and nothing here logs the token, the password or the body.
 function handle_api_send(): void
 {
-  $auth = api_route_auth('POST', 'send:invoice');
+  $auth = api_route_auth('POST', 'send');
   $token = $auth['token'];
   $cfg = $token['constraints']['send'] ?? null;
   if (!is_array($cfg) || empty($cfg['from']) || empty($cfg['allowlist'])) {
@@ -9912,6 +9953,9 @@ function handle_sync(): void
     'skipped'  => $r['skipped'],
     // `changed` is the open folder's: it is what decides the list refresh.
     'changed'  => $r['changed'],
+    // So is `rev`, read after the sync: it catches what another request (the
+    // worker, another tab, an earlier poll) already wrote to the cache.
+    'rev'      => cache_list_rev($me, $folder),
     // `arrivals` is INBOX's: it is what raises a notification, and only the
     // inbox is a notification source.
     'arrivals' => $inbox['arrivals'],
@@ -10143,7 +10187,7 @@ function handle_settings(): void
           $probe->disconnect();
         }
         $smtpOk = true;
-        if ($imapOk && in_array('send:invoice', $valid['scopes'], true)) {
+        if ($imapOk && in_array('send', $valid['scopes'], true)) {
           $smtpErr = null;
           $smtp = smtp_connect((string)$mailConfig['smtp']['server'],
             (int)$mailConfig['smtp']['port'], $username, $password, $smtpErr,
@@ -11479,7 +11523,7 @@ html:has(.compose-actions) { scroll-padding-bottom:80px; }
    divider to the block in between, so it gets it back here. */
 .api-switches .settings-subform + .settings-toggle { border-top:1px solid var(--border); padding-top:16px; margin-top:12px; }
 .api-tokens-card .api-send-fields, .api-tokens-card .api-folder-fields { display:none; }
-.api-tokens-card form:has(input[name="token_scopes[]"][value="send:invoice"]:checked) .api-send-fields { display:block; }
+.api-tokens-card form:has(input[name="token_scopes[]"][value="send"]:checked) .api-send-fields { display:block; }
 .api-tokens-card form:has(input[name="token_scopes[]"][value="read"]:checked) .api-folder-fields { display:block; }
 .api-switches .settings-subform { margin-top:12px; }
 /* Two short fields side by side (the send limit and cap). */
@@ -13277,9 +13321,15 @@ JS
       wireMailbox();
       // A pagination swap keeps the keyboard cursor where it was; a folder
       // switch starts clean. `opts.cursor` is the index of the row that was
-      // selected before the fresh list replaced this one.
+      // selected before the fresh list replaced this one. A sync swap passes
+      // `opts.cursorUid` instead: new mail above the cursor shifts every index,
+      // so it follows the message.
       if (opts.cursor !== undefined) kbCursorSet(opts.cursor);
+      else if (opts.cursorUid) kbCursorKeep(opts.cursorUid, opts.cursorFocus);
       else kbCursorClear();
+      // A navigation (a folder switch, Back, a page) lands on a chip the boot
+      // check never saw. A stale one syncs now, not a period from now.
+      if (!opts.keepScroll) syncIfStale();
       return true;
     });
   }
@@ -13568,11 +13618,22 @@ JS
     var box = doc.querySelector('.sync');
     return box ? (box.getAttribute('data-folder') || 'INBOX') : 'INBOX';
   }
-  // Whether the open listing is flagged stale by the server (sync_is_stale()).
-  // A page with no chip (reader, compose, settings) has no listing to correct.
+  // Whether the open listing is flagged stale by the server (sync_is_stale(), or
+  // counters ahead of the cache). Read at boot and after every in-place
+  // navigation. A page with no chip (reader, compose, settings) has no listing
+  // to correct.
   function syncIsStaleAtBoot(){
     var box = doc.querySelector('.sync');
     return !!box && box.getAttribute('data-sync-stale') === '1';
+  }
+  // A stale listing syncs at once. A sync already out belongs to the folder the
+  // user just left, and its answer is dropped for this one, so this one is
+  // queued behind it rather than sent over it.
+  var syncQueued = false;
+  function syncIfStale(){
+    if (!syncPeriod() || !syncIsStaleAtBoot()) return;
+    if (syncBusy) { syncQueued = true; return; }
+    syncPoll(false);
   }
   // The period comes from the topbar, the one element render_page() puts on
   // every signed-in page. It is SYNC_CLIENT_MIN_PERIOD (a minute) or 0, from the
@@ -13601,7 +13662,9 @@ JS
     if (doc.querySelector('.row-gone')) return false;
     if (doc.querySelector('.busy')) return false;
     if (doc.querySelector('.opening')) return false;
-    if (kbCursor >= 0) return false;
+    // The keyboard cursor is not a blocker: a j/k reader always has one, so the
+    // list never refreshed for them. syncSwap() keeps it on the same message.
+    //
     // A selection is work in progress: reloading throws away every ticked row,
     // and the batch that was about to act on them has gone with it. A blocked
     // swap does not stall the chain -- the tick sets syncStale and a later tick
@@ -13625,7 +13688,13 @@ JS
     var page = m ? m[1] : '';
     var target = page === 'inbox' ? '?page=folder&folder=INBOX' : (page === 'folder' ? qs : '');
     if (!target) { win.location.href = win.location.href; return; }
-    loadMailbox(target, { keepScroll: true }).then(function(ok){
+    var cur = kbCursorRow();
+    var curLink = cur ? cur.querySelector('.mail-main') : null;
+    loadMailbox(target, {
+      keepScroll: true,
+      cursorUid: cur ? cur.getAttribute('data-uid') : null,
+      cursorFocus: !!curLink && doc.activeElement === curLink,
+    }).then(function(ok){
       if (!ok) win.location.href = win.location.href;
     }).catch(function(){
       win.location.href = win.location.href;
@@ -13704,18 +13773,42 @@ JS
       if (folder !== syncFolder()) return;
       // Nothing to refresh: the reader, compose and settings have no open
       // listing, and reloading the composer would throw away the draft in it.
-      if (!doc.querySelector('.sync')) return;
-      if (d.changed > 0 || syncStale) {
+      var chip = doc.querySelector('.sync');
+      if (!chip) return;
+      // The cache moved since these rows were rendered, whoever moved it. A
+      // chip with no fingerprint (search, a live page) is never compared.
+      var rendered = chip.getAttribute('data-rev');
+      var moved = rendered !== null && d.rev !== undefined && d.rev !== null && String(d.rev) !== rendered;
+      if (d.changed > 0 || moved || syncStale) {
         if (syncCanSwap()) syncSwap();
-        else syncStale = true;
+        else { syncStale = true; syncRetryLater(); }
       }
     }).catch(function(){
       syncBusy = false;
       syncChip(false);
       syncLabel('Offline', true);
     }).then(function(){
+      if (syncQueued) { syncQueued = false; syncPoll(false); return; }
       syncSchedule();
     });
+  }
+
+  // A deferred swap is retried locally, so it lands a moment after the dialog
+  // closes or the row finishes leaving, not a whole period later. No request:
+  // the rows are already in the cache. A later page never swaps, so it is not
+  // retried either.
+  var SYNC_RETRY_MS = 2000;
+  var syncRetry = null;
+  function syncRetryLater(){
+    if (syncRetry !== null) return;
+    var pm = /[?&]p=(\d+)/.exec(win.location.search || '');
+    if (pm && parseInt(pm[1], 10) > 1) return;
+    syncRetry = win.setTimeout(function(){
+      syncRetry = null;
+      if (!syncStale || !doc.querySelector('.sync')) return;
+      if (syncCanSwap()) syncSwap();
+      else syncRetryLater();
+    }, SYNC_RETRY_MS);
   }
 
   // Only the chip. The chain above is module level, so re-wiring after a folder
@@ -13931,6 +14024,21 @@ JS
     var link = row.querySelector('.mail-main');
     if (link && link.focus) link.focus();
     if (row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+  }
+  // Put the cursor back on a message after a sync swap. No scrolling (the swap
+  // keeps the reader's place) and focus only if the cursor had it, so a sync in
+  // the background never pulls focus out of wherever the user is.
+  function kbCursorKeep(uid, refocus){
+    var rows = kbRows();
+    kbCursorClear();
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-uid') !== String(uid)) continue;
+      kbCursor = i;
+      rows[i].classList.add('cursor');
+      var link = rows[i].querySelector('.mail-main');
+      if (refocus && link && link.focus) link.focus();
+      return;
+    }
   }
   function kbCursorMove(delta){
     var rows = kbRows();
@@ -15089,9 +15197,11 @@ function view_mailbox(array $d): string
     // the age into `.sync-text`. Both are load-bearing: without the wrapper
     // $('.sync') is empty and nothing ever syncs. data-sync-stale is the leaf the
     // boot poll reads: the cache survives logout, so a fresh login would show old
-    // rows and wait a whole period before correcting them.
+    // rows and wait a whole period before correcting them. data-rev is the
+    // cache_list_rev() the rows were rendered from; the poll compares it.
     . '<div class="sync" data-folder="' . h(urlencode($d['current_folder'])) . '"'
-    . (sync_is_stale((int)($d['last_sync_ts'] ?? 0), time(), SYNC_CLIENT_MIN_PERIOD)
+    . (isset($d['rev']) && $d['rev'] !== '' ? ' data-rev="' . h((string)$d['rev']) . '"' : '')
+    . (sync_is_stale((int)($d['last_sync_ts'] ?? 0), time(), SYNC_CLIENT_MIN_PERIOD) || !empty($d['behind'])
       ? ' data-sync-stale="1"' : '') . '>'
     . '<button class="btn btn-sm sync-btn tip" type="button" data-tip="Check for new mail">'
     . icon('progress-check') . ' <span class="sync-text">'
@@ -16409,7 +16519,7 @@ function view_api_tokens_card(array $d): string
   $expiry = (string)($old['token_expiry_days'] ?? '90');
   $source = (string)($old['credential_source'] ?? 'identity');
   $scopeOptions = [
-    'send:invoice' => 'Send invoice (one fixed From, allowlisted recipients, PDF only)',
+    'send' => 'Send email (one fixed From, allowlisted recipients, a daily limit, PDF attachments only)',
     'sync' => 'Sync worker (keeps the cache warm; counts only, no content)',
     'read' => 'Read (assistant: folders, list, search, message text)',
     'read:organize' => 'Organize (needs Read; mark read/unread, archive, move -- never delete, never to Trash or Spam)',
@@ -16452,7 +16562,7 @@ function view_api_tokens_card(array $d): string
   foreach ($scopeOptions as $scope => $text) {
     $h .= api_token_switch_row('token-scope-' . preg_replace('/[^a-z]+/', '-', $scope), 'token_scopes[]', $scope,
       '<code>' . h($scope) . '</code>', $text, in_array($scope, $oldScopes, true), 'api-scope');
-    if ($scope === 'send:invoice') {
+    if ($scope === 'send') {
       $h .= $sendFields;
     } elseif ($scope === 'read:organize') {
       $h .= $folderFields;

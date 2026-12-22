@@ -224,6 +224,24 @@ page with a period and a stale chip calls `syncPoll(false)` at once (it reschedu
 everything else keeps the one-period cadence. A fresh chip is deliberately not flagged: an
 eager sync on every navigation would be redundant, and the server throttle is only 15s.
 
+**The same check runs after every in-place navigation.** `loadMailbox()` without
+`keepScroll` (a folder switch, Back, a page) calls `syncIfStale()`. Checking only at boot was
+the "29 min ago until I leave the tab" bug: the swapped-in chip was stale and nothing read it
+until the next tick or a `visibilitychange`. A sync still out is for the folder just left, and
+its answer is dropped for the new one, so `syncIfStale()` sets `syncQueued` and the poll's
+final step sends the new folder's sync instead of scheduling. The chip is also stale when
+`folder_view_data()` reports `behind`: a `counts_sweep()` STATUS taken *after* the folder's
+last sync disagrees with it, so the sidebar counter already knows mail the rows do not show.
+
+**`changed` is not the refresh signal on its own; the cache fingerprint is.** `changed` counts
+only this request's writes. The worker, another tab, or the reader page's poll fill the same
+cache and then every poll here answers `changed: 0`, so a page painted before them (or restored
+from bfcache) kept its rows for ever. `view_mailbox()` puts `cache_list_rev()` on the chip as
+`data-rev`, `?page=sync` answers the open folder's `rev` after syncing, and a difference swaps.
+A chip with no `data-rev` (search, a live page) is never compared. One consequence: the user's
+own optimistic actions move the fingerprint too, so the next poll swaps once to the same rows.
+That is harmless and cheaper than tracking whose write it was.
+
 Each tick re-reads `.sync[data-folder]` **at request time and again on response**. Capturing
 it once was a live bug: a sync in flight during a folder swap dragged the user back to the old
 folder. A page with no chip (reader, compose, settings) names `INBOX`, and the server syncs
@@ -235,12 +253,18 @@ the sidebar's active entry matches on) and only falls back to `win.location.href
 win.location.href` when the swap fails or the page is not a folder listing (search). A reload
 re-ships the chrome and re-runs the script; the swap moves only the rows. The js stub cannot
 parse `innerHTML`, so every swap there *fails* and the S63 rows assert the fetched partial URL
-plus the fallback href assignment. It happens only when `syncCanSwap()`: a `.sync` chip is present (so there is an open
-listing at all), and no `dialog[open]`, no `.row-gone`/`.busy`/`.opening`, `kbCursor < 0`,
-`pickCount() === 0`, page 1. The chip check is the one that saves a draft: the reader, compose and
+plus the fallback href assignment. S65's `swapPage()` makes a swap complete: the section's
+parent gets a `replaceChild()` that re-registers nodes, and `loadMailbox()`'s wrapper `div`
+hands out prepared sections from a queue. It happens only when `syncCanSwap()`: a `.sync` chip is present (so there is an open
+listing at all), and no `dialog[open]`, no `.row-gone`/`.busy`/`.opening`,
+`pickCount() === 0`, page 1. The keyboard cursor is **not** a blocker any more: a j/k reader
+always has one, so their list never refreshed. `syncSwap()` passes `cursorUid` and
+`kbCursorKeep()` puts the cursor back on the same message (new mail above shifts every index),
+refocusing only if the cursor had focus. The chip check is the one that saves a draft: the reader, compose and
 settings have no chip, `changed` there is the Inbox's, and reloading the composer would throw
-away the message being written. Otherwise `syncStale` remembers it and a later tick refreshes
-even when that sync reports nothing new. There is no `reloaded` flag any more: that was the
+away the message being written. Otherwise `syncStale` remembers it, `syncRetryLater()`
+re-checks every 2s with no request (not on a later page, which never swaps), and the swap lands
+moments after the blocker clears. There is no `reloaded` flag any more: that was the
 one-refresh-per-page-load guard, and a poll loop needs to keep refreshing.
 
 **A sync refresh keeps the reader's place.** `syncSwap()` calls
@@ -250,10 +274,10 @@ even when new rows arrive above it. If that row is gone, the offset is adjusted 
 document height difference. Scrolling is therefore not a reason to defer; a folder
 switch still starts at the top.
 
-`pickCount()` is in that list for the same reason `kbCursor < 0` is: a swap throws
+`pickCount()` is in that list because a swap throws
 the selection away, and the batch about to act on it goes with it. A blocked swap
-does not stall the chain — the tick sets `syncStale`, so the list reloads up to one
-period after the selection clears. `syncCanSwap()` is module-private, so the js guard
+does not stall the chain — the tick sets `syncStale` and the local retry swaps once the
+selection clears. `syncCanSwap()` is module-private, so the js guard
 is a **row in the S63 poll guard table** that selects by a dispatched click and
 asserts through `win._hrefs`; calling the predicate directly would test the predicate
 and not the wiring that has to reach it. That row needed a fourth slot in the table,

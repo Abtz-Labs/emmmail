@@ -178,6 +178,13 @@ unchanged. A `folder_state` row for a never-synced folder also reads as "known e
 - `counts_sweep()` STATUSes the others (60s per folder) on the sync's shared lazy connection.
 - `cache_mark_read()` bumps a counter only when the cached flag actually flips.
 - The Drafts badge is the total, because drafts are `\Seen`.
+- `folder_view_data()` reads them back as `behind`: a counter row with `checked_at` after the
+  folder's `last_sync_ts` that disagrees with `folder_state` means the server moved on since
+  the rows were cached. `db_bump_folder_unseen()` leaves `checked_at` alone, so a read in the
+  app is no evidence. `behind` only flags the chip; it never connects on render.
+- `cache_list_rev()` fingerprints a folder's cached rows (count, uid sums, uid-weighted flag
+  sums, crc32). One aggregate over the folder's rows, no schema change. It is what the client
+  compares, since `changed` cannot see another request's writes.
 
 ## The folder list cache has two readers, and only one honours the TTL
 

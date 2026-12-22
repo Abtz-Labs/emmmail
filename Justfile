@@ -29,6 +29,9 @@ start *args:
         . ./.env
         set +a
     fi
+    # The built-in server answers one request at a time by default, so a
+    # background sync would hold up the next click. A .env value wins.
+    export PHP_CLI_SERVER_WORKERS="${PHP_CLI_SERVER_WORKERS:-4}"
     if [ -f .server.pid ] || [ "$(lsof -ti :$port | head -1)" != "" ]; then
         echo "Server already running."
         exit 0
@@ -45,6 +48,7 @@ start *args:
 [doc('Stop dev server')]
 stop:
     @if [ -f .server.pid ]; then \
+        pkill -P $(cat .server.pid) 2>/dev/null; \
         kill $(cat .server.pid) 2>/dev/null && echo "Server stopped" || echo "Server not running"; \
         rm -f .server.pid; \
     else \

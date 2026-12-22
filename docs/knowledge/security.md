@@ -215,7 +215,7 @@ match falls back to the ledger, which stays the primary guard.
 
 ## The sync and assistant scopes
 
-`sync`, `read`, `read:organize`, `read:attachments`, `draft` join `send:invoice` in
+`sync`, `read`, `read:organize`, `read:attachments`, `draft` join `send` in
 `api_scopes()`, and their routes join `api_routes()`. The same rules hold, plus:
 
 - **Every `read:*` scope requires `read`** at creation (`read:organize` was plain `organize`
