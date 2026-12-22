@@ -26,6 +26,10 @@ That's the whole stack.
 - Inbox sorted by received time (newest first)
 - Folders ordered sensibly: Inbox, Drafts, Sent, Spam, Archive | Trash | others
 - Compose, send (SMTP), reply, reply all, and forward, with attachments
+- Scoped API tokens (Settings → API tokens): an expiring `send:invoice` token
+  sends one fixed-From message with a PDF to an allowlisted recipient, with
+  idempotency keys. The server stores no usable credential: each token seals
+  its identity password under a key derived from the token itself
 - Markdown composer that formats as you type (see [Composer](#composer)); the
   recipient gets HTML, and the Markdown source is the plain-text part
 - Cc and Bcc (Bcc travels in the SMTP envelope only; it is recorded solely on
@@ -421,6 +425,77 @@ An operator can pin the app to one mail server, one sign-in domain, or both.
   is not ended. The email field shows the first domain as a hint
   (`you@example.com`).
 
+### API tokens and the send API
+
+External automation — a monthly invoice sender — can send from a mailbox
+without a browser session, through a **scoped API token** created in
+**Settings → API tokens**. The shape is the one Tasssks users know: generate a
+token, it is shown only once, it is listed with its last-used time, it can be
+revoked, and callers authenticate with `Authorization: Bearer <token>` — no
+session, no CSRF token. The differences are deliberate: tokens are **scoped**
+and **expiring** (30–365 days, never forever), creation asks for your current
+password again, and a token never travels in a URL query string (URLs land in
+logs).
+
+Emmmail stores no usable authentication data on the server, and tokens keep
+that invariant. At creation you choose the credential the token seals: your
+main password, or — recommended — a separate provider identity (e.g. a Migadu
+identity) that is service-limited and revocable on its own. The identity is
+checked against the mail server (IMAP and SMTP) before anything is stored,
+then encrypted under a key derived from the token secret itself (keyed BLAKE2b
++ secretbox; the secret is 256 random bits, so no password KDF is needed). The
+database holds only the token's hash and that ciphertext: **token + database
+together** can decrypt the identity password, either half alone cannot. That
+is why the Settings copy insists on one token per scope, a short-ish expiry,
+and a limited identity. Revoking a token wipes its ciphertext immediately. The
+web server must pass the `Authorization` header through to PHP (Apache +
+PHP-FPM sometimes needs `CGIPassAuth On`).
+
+Invalid, expired and revoked tokens all answer the same generic
+`401 {"ok":false,"error":"unauthorized"}`; a valid token without the scope
+answers `403 scope_denied`. Auth failures throttle per IP on the same terms as
+login, in a separate bucket so API probing never locks sign-in. Every call is
+audited by token/action/result — the audit log has no column that could hold
+a subject, recipient or body (the send ledger below keeps the recipient of
+each idempotency key, which is what it exists to check).
+
+#### send:invoice — `POST ?page=apiSend`
+
+The From is fixed at creation (your address or a saved send-as address),
+recipients must be on the allowlist (1–10 addresses), there is no Cc/Bcc, the
+attachment must be a single PDF (checked by its `%PDF-` start and `%%EOF`
+end), and sends are capped per day. Every request carries an
+`idempotency_key` (e.g. an invoice id): it is stamped on the message as
+`X-Emmmail-Idempotency-Key`, claimed in the database (`api_send_log`) before
+SMTP, and looked for in Sent before sending, so a retry after a timeout cannot
+deliver the same message twice. The Sent check only counts a message whose
+stamped header equals the key exactly — IMAP's text search is a substring
+match, so `261221#1` would otherwise "find" `261221#10`, or any mail that
+mentions the invoice number. A key whose outcome is genuinely unknown (the
+connection died after `DATA`) is burned rather than retried; there is no UI
+for it yet — check Sent, then resolve the row in `api_send_log` by hand.
+
+```bash
+curl -X POST 'https://webmail.example.com/?page=apiSend' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"subject":"Invoice 261221#1","body":"Hello,\n\nInvoice attached.",
+       "idempotency_key":"261221#1",
+       "attachment":{"filename":"261221#1 - Client Invoice.pdf",
+                     "content_base64":"<base64 pdf>"}}'
+# {"ok":true,"message_id":"<...>","filed_in_sent":true,"idempotency_key":"261221#1"}
+```
+
+`to` may be omitted only when the allowlist has exactly one address. The body
+is Markdown, rendered like the composer's. Unknown fields are refused.
+Failures answer `{"ok":false,"error":"<code>"}` — `unauthorized`,
+`scope_denied`, `recipient_not_allowed`, `invalid_payload`,
+`invalid_attachment`, `attachment_too_large`, `already_sent`, `in_progress`,
+`outcome_unknown`, `rate_limited`, `send_failed`, `mail_unavailable` — with
+matching HTTP statuses and no internal detail. SMTP success with a failed Sent
+append still answers 200 with `filed_in_sent: false`: never retry a delivered
+message. Contacts are not recorded for API sends.
+
 ### Per-account settings
 
 Each account configures its own copy of these (Settings page, stored per user):
@@ -492,13 +567,16 @@ Routing is `index.php?page=<page>`:
   content hash `v=`; no login)
 - `search`, `settings`, `contacts` (JSON autocomplete), `trustSender`
 - `saveOnboarding` (JSON; first-access folder-map onboarding save)
+- `apiSend` (JSON; POST + `Authorization: Bearer` token with the
+  `send:invoice` scope; no session, no CSRF — see
+  [API tokens and the send API](#api-tokens-and-the-send-api))
 - `sync` (JSON; background header sync, called by the client every minute, when
   the tab becomes visible, and when the sync chip is clicked. A full flag
   reconcile runs at most every five minutes; the rest is one `STATUS`)
 
 ## Database
 
-`emmmail.sqlite` holds nine tables. The schema is versioned with SQLite's
+`emmmail.sqlite` holds thirteen tables. The schema is versioned with SQLite's
 `PRAGMA user_version` and migrated forward automatically on first open; there is
 no down path.
 
@@ -516,6 +594,12 @@ no down path.
   it. Every page renders the last copy whatever its age (cache-first); the
   background sync re-reads it every 15 minutes, on a connection it already opened.
 - `folder_counts` — the sidebar counters (unseen and total per folder)
+- `api_tokens` — scoped API tokens: secret hash, scopes, constraints, and the
+  mail credential encrypted under a key derived from the token itself
+- `api_send_log` — send idempotency ledger, one row per account + key
+  (`claimed`/`sent`/`failed`/`unknown`)
+- `api_attempts` — API throttle bookkeeping (auth failures, daily send cap)
+- `api_audit_log` — token/action/result audit; no column can hold content
 
 Headers are cached on disk so that list views render without contacting the
 server, and opening a message stores a short plain-text snippet to make local
@@ -594,6 +678,11 @@ suite skips gracefully when no credentials are provided.
 - Session hardening: HTTP-only, SameSite=Strict, secure flag over HTTPS,
   strict mode, and IP binding
 - Login brute-force rate limiting with a sliding window
+- API tokens are scoped and expiring, created in Settings with password
+  re-auth and shown once; the server stores only each token's hash and its
+  credential encrypted under a key derived from the token secret, so the
+  database alone decrypts nothing. Token + database together do — use a
+  service-limited provider identity per token
 - SMTP message-building sanitizes/encodes headers against CRLF and header
   injection
 - Sensitive secrets are never echoed back after login

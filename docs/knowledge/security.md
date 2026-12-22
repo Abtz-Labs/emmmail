@@ -162,3 +162,48 @@ the last `@`, and `view_login()` shows the first one as the email placeholder.
 `handle_save_draft` and `handle_send`: past `post_max_size` PHP empties `$_POST`/`$_FILES`, so
 without the early check the user sees "Security token invalid." instead of "Message too
 large".
+
+## API tokens seal their credential; the server stores no usable auth
+
+The token routes (`api_routes()`: `apiSend` today) are the routes with no session and no
+CSRF: a Bearer token is the credential and it is not ambient. The bootstrap reads that one
+list to skip `session_start()` and the CSRF mint, so adding a route is one edit. The UX
+mirrors Tasssks (generate in Settings, shown once, listed with last-used, revocable) with
+its weaknesses fixed: tokens are scoped and expiring, creation requires password re-auth
+(compared `hash_equals()` against the session copy; failures throttle in `api_attempts`
+kind `token_create`, never `login_attempts`, so guessing cannot lock sign-in), and a token
+never travels in a URL.
+
+**The invariant:** a token row holds the secret's SHA-256 hash and the mail credential
+encrypted under a key derived from the secret itself — keyed BLAKE2b
+(`sodium_crypto_generichash`, secret as key, token id in the message, so rows cannot be
+swapped). No password KDF: the secret is 256 random bits, and Argon2id would cost 64 MiB
+per request for no strength. The key is never the stored (unkeyed) hash. The server alone
+decrypts nothing. **Token + database together decrypt the identity password** — that
+sentence belongs in every doc surface, with its mitigations: service-limited revocable
+provider identity per token, one token per scope, short-ish expiry, revoke wipes the
+ciphertext. Invalid/expired/revoked are one generic 401; only a proven token lacking the
+scope gets 403. Auth failures throttle per `client_ip()` in `api_attempts`, apart from
+`login_attempts`. The audit log records token/action/result only. Creation validates an
+entered identity against IMAP (and SMTP for send) with hosts from the session config, never
+from the form; the identity must belong to the same mailbox, which the server cannot prove.
+
+**Scope lives in the token, never in the request.** Fixed From, recipient allowlist,
+unknown JSON fields refused (cc/bcc/from are exactly the scope send does not have), PDF
+only by magic + `%%EOF`, daily cap per token.
+
+**Idempotency ordering is load-bearing:** IMAP connect, the Sent duplicate check, then the
+`api_send_log` claim (per account + key), then SMTP. `smtp_send()`'s `$stage` out-param
+marks the DATA terminator: failure after it with no verdict is `unknown` and burns the key
+(`409 outcome_unknown`, manual resolution) because a retry could duplicate an invoice; an
+explicit rejection is `failed` and may retry. SMTP success with a failed Sent append still
+answers 200 with `filed_in_sent: false` — never invite a retry of a delivered message.
+
+**A TEXT hit is a candidate, never proof.** c-client has no `HEADER` search key, so the
+Sent check searches `TEXT "<key>"` — a substring match over headers *and* body. Key
+`261221#1` matches a message stamped `261221#10`, and any mail that mentions the invoice
+number. Treated as proof, that answered `already_sent` and wrote `sent` into the ledger for
+an invoice that never went out — and automation reads `already_sent` as success.
+`api_folder_has_idempotency_key()` fetches each candidate's header (`rawHeaderByUid()`,
+newest 50) and compares `X-Emmmail-Idempotency-Key` exactly; anything short of an exact
+match falls back to the ledger, which stays the primary guard.

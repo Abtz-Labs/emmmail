@@ -70,7 +70,7 @@ define('DEFAULT_SHOW_REMOTE_IMAGES', '0');
 define('LOGIN_MAX_FAILURES', 5);
 define('LOGIN_WINDOW_SECONDS', 900);       // 15 min
 define('SEARCH_CACHE_TTL_SECONDS', 604800); // 7 days
-define('SCHEMA_VERSION', 6);               // see db_migration_step()
+define('SCHEMA_VERSION', 7);               // see db_migration_step()
 define('FOLDER_LIST_TTL_SECONDS', 900);    // 15 min; LIST rarely changes
 define('UNDO_FLUSH_TRIES', 3);             // a queued message that can be neither sent nor saved
 define('SYNC_FULL_INTERVAL_SECONDS', 300); // flag reconcile cadence; STATUS catches arrivals, expunges and reads
@@ -135,7 +135,9 @@ session_set_cookie_params([
   'httponly' => true,
   'samesite' => 'Strict',
 ]);
-if (session_status() === PHP_SESSION_NONE) session_start();
+// The token API routes are session-free: no cookie is minted and no session
+// lock is taken for them. api_routes() is the one list.
+if (!in_array($_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();
 
 // Cap TCP/connection timeouts so a slow or unreachable mail server fails fast
 // instead of hanging the request (and crashing PHP at shutdown).
@@ -1773,7 +1775,8 @@ function smtp_build_raw_message($from, $to, $subject, $body, $fromName = '', $at
       $name = sanitize_header_value($att['name'] ?? 'attachment');
       $data = $att['data'] ?? '';
       $bodyRaw .= "\r\n--$boundaryMixed\r\n";
-      $bodyRaw .= 'Content-Type: application/octet-stream; name="=?UTF-8?B?' . base64_encode($name) . '?="' . "\r\n";
+      $type = ($att['type'] ?? '') === 'application/pdf' ? 'application/pdf' : 'application/octet-stream';
+      $bodyRaw .= 'Content-Type: ' . $type . '; name="=?UTF-8?B?' . base64_encode($name) . '?="' . "\r\n";
       $bodyRaw .= "Content-Transfer-Encoding: base64\r\n";
       $bodyRaw .= 'Content-Disposition: attachment; filename="=?UTF-8?B?' . base64_encode($name) . '?="' . "\r\n\r\n";
       $bodyRaw .= chunk_split(base64_encode($data)) . "\r\n";
@@ -1827,6 +1830,38 @@ function smtp_raw_with_bcc(string $raw, string $bcc): string
     return $raw;
   }
   return substr($raw, 0, $split) . "\r\n" . _fold_header('Bcc', $bcc) . substr($raw, $split);
+}
+
+/**
+ * Stamp the caller's idempotency key on an already-built message, the same
+ * way smtp_raw_with_bcc() folds Bcc onto the transmitted bytes: the copy
+ * filed in Sent and the copy the recipient gets are one message, and the
+ * Sent duplicate check searches for this header. The key charset is
+ * validated before it gets here; sanitize_header_value() is the belt.
+ */
+function api_raw_with_idempotency_key(string $raw, string $key): string
+{
+  $key = sanitize_header_value($key);
+  if ($key === '') {
+    return $raw;
+  }
+  $split = strpos($raw, "\r\n\r\n");
+  if ($split === false) {
+    return $raw;
+  }
+  return substr($raw, 0, $split) . "\r\n" . _fold_header('X-Emmmail-Idempotency-Key', $key) . substr($raw, $split);
+}
+
+// The Message-ID smtp_build_raw_message() minted, read back from the header
+// block so the API can return (and ledger) the id that actually went out.
+function api_message_id_from_raw(string $raw): ?string
+{
+  $split = strpos($raw, "\r\n\r\n");
+  $head = $split === false ? $raw : substr($raw, 0, $split);
+  if (preg_match('/^Message-ID:\s*(<[^>\r\n]+>)/mi', $head, $m)) {
+    return $m[1];
+  }
+  return null;
 }
 
 // [4] SQLite -----------------------------------------------------------------
@@ -2111,6 +2146,66 @@ function db_migration_step(PDO $pdo, int $version): void
         $pdo->exec("ALTER TABLE login_attempts ADD COLUMN email TEXT NOT NULL DEFAULT ''");
       }
       $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_email ON login_attempts(email, attempted_at)");
+      break;
+
+    case 7:
+      // Scoped API tokens (Settings-created, Bearer-authenticated routes,
+      // starting with apiSend). api_tokens holds only the secret's hash and the mail
+      // credential encrypted under a key derived from the secret itself --
+      // the server stores no usable authentication data, here as everywhere.
+      // api_send_log is the send idempotency ledger, claimed before SMTP so
+      // a crash or retry cannot silently send the same invoice twice.
+      // api_attempts is throttle bookkeeping (auth failures per IP, per-token
+      // rate limits), kept apart from login_attempts so API probing never
+      // locks the human out of sign-in, or vice versa. api_audit_log records
+      // token/action/result only -- no column can hold content.
+      $pdo->exec("CREATE TABLE IF NOT EXISTS api_tokens (
+        id                TEXT PRIMARY KEY,
+        secret_hash       TEXT NOT NULL,
+        account_key       TEXT NOT NULL,
+        account_email     TEXT NOT NULL,
+        label             TEXT NOT NULL,
+        scopes            TEXT NOT NULL,
+        constraints       TEXT NOT NULL DEFAULT '{}',
+        mail_username     TEXT NOT NULL,
+        mail_config       TEXT NOT NULL,
+        credential_cipher TEXT NOT NULL,
+        created_at        INTEGER NOT NULL,
+        expires_at        INTEGER NOT NULL,
+        last_used_at      INTEGER,
+        revoked_at        INTEGER
+    )");
+      $pdo->exec("CREATE INDEX IF NOT EXISTS idx_api_tokens_account ON api_tokens(account_key)");
+      $pdo->exec("CREATE TABLE IF NOT EXISTS api_send_log (
+        account_key     TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        token_id        TEXT NOT NULL DEFAULT '',
+        recipient       TEXT NOT NULL DEFAULT '',
+        state           TEXT NOT NULL,
+        message_id      TEXT NOT NULL DEFAULT '',
+        filed_in_sent   INTEGER NOT NULL DEFAULT 0,
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL,
+        PRIMARY KEY (account_key, idempotency_key)
+    )");
+      $pdo->exec("CREATE TABLE IF NOT EXISTS api_attempts (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        ip           TEXT NOT NULL,
+        kind         TEXT NOT NULL,
+        token_id     TEXT NOT NULL DEFAULT '',
+        success      INTEGER NOT NULL DEFAULT 0,
+        attempted_at INTEGER NOT NULL
+    )");
+      $pdo->exec("CREATE INDEX IF NOT EXISTS idx_api_attempts ON api_attempts(kind, ip, attempted_at)");
+      $pdo->exec("CREATE TABLE IF NOT EXISTS api_audit_log (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_id    TEXT,
+        account_key TEXT NOT NULL DEFAULT '',
+        action      TEXT NOT NULL,
+        result      TEXT NOT NULL,
+        created_at  INTEGER NOT NULL
+    )");
       break;
 
     default:
@@ -3383,6 +3478,242 @@ function db_cleanup_login_attempts($olderThanSeconds = 86400)
   $cutoff = time() - $olderThanSeconds;
   $stmt = $pdo->prepare('DELETE FROM login_attempts WHERE attempted_at < ?');
   $stmt->execute([$cutoff]);
+}
+
+// --- Scoped API tokens: storage (schema v7) ---
+// Tokens are created in Settings from an authenticated session (the same
+// shape Tasssks users know: shown once, listed, revocable), but scoped and
+// expiring. The row holds the secret's SHA-256 hash and the mail credential
+// encrypted under a key derived from the secret itself, so the server alone
+// can decrypt nothing: token + database together are the capability, either
+// alone is not. See docs/plans/2026-12-22-api-tokens-send.md.
+function db_api_token_create(array $row): bool
+{
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $stmt = $pdo->prepare('INSERT INTO api_tokens
+      (id, secret_hash, account_key, account_email, label, scopes, constraints,
+       mail_username, mail_config, credential_cipher,
+       created_at, expires_at, last_used_at, revoked_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)');
+    $stmt->execute([
+      $row['id'], $row['secret_hash'], $row['account_key'], $row['account_email'],
+      $row['label'],
+      json_encode(array_values($row['scopes'])),
+      json_encode($row['constraints'], JSON_INVALID_UTF8_SUBSTITUTE),
+      $row['mail_username'],
+      json_encode($row['mail_config']),
+      $row['credential_cipher'],
+      (int)$row['created_at'], (int)$row['expires_at'],
+    ]);
+    return true;
+  } catch (Throwable $e) {
+    return false;
+  }
+}
+
+// Full row for authentication, ciphertext included. Never render this.
+function db_api_token_get(string $id): ?array
+{
+  $pdo = db_open();
+  if (!$pdo) return null;
+  try {
+    $stmt = $pdo->prepare('SELECT * FROM api_tokens WHERE id = ?');
+    $stmt->execute([$id]);
+    $row = $stmt->fetch();
+    if (!$row) return null;
+    $row['scopes'] = json_decode((string)$row['scopes'], true) ?: [];
+    $row['constraints'] = json_decode((string)$row['constraints'], true) ?: [];
+    $row['mail_config'] = json_decode((string)$row['mail_config'], true) ?: [];
+    foreach (['created_at', 'expires_at', 'last_used_at', 'revoked_at'] as $k) {
+      $row[$k] = $row[$k] === null ? null : (int)$row[$k];
+    }
+    return $row;
+  } catch (Throwable $e) {
+    return null;
+  }
+}
+
+// What Settings may show: label, scopes, expiry, last used. No hash, no
+// ciphertext, no credential -- selected column by column so a future column
+// cannot leak into the page by accident.
+function db_api_tokens_for_account(string $accountKey): array
+{
+  $pdo = db_open();
+  if (!$pdo) return [];
+  try {
+    $stmt = $pdo->prepare('SELECT id, label, scopes, mail_username,
+        created_at, expires_at, last_used_at, revoked_at
+      FROM api_tokens WHERE account_key = ? ORDER BY created_at DESC');
+    $stmt->execute([$accountKey]);
+    $out = [];
+    foreach ($stmt->fetchAll() as $r) {
+      $r['scopes'] = json_decode((string)$r['scopes'], true) ?: [];
+      foreach (['created_at', 'expires_at', 'last_used_at', 'revoked_at'] as $k) {
+        $r[$k] = $r[$k] === null ? null : (int)$r[$k];
+      }
+      $out[] = $r;
+    }
+    return $out;
+  } catch (Throwable $e) {
+    return [];
+  }
+}
+
+// Revoke is scoped to the owning account: another session naming this id
+// changes nothing. The row stays as a tombstone so the audit trail keeps
+// meaning something; the credential ciphertext is wiped with it.
+function db_api_token_revoke(string $id, string $accountKey, int $now): bool
+{
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $stmt = $pdo->prepare("UPDATE api_tokens
+      SET revoked_at = ?, credential_cipher = ''
+      WHERE id = ? AND account_key = ? AND revoked_at IS NULL");
+    $stmt->execute([$now, $id, $accountKey]);
+    return $stmt->rowCount() === 1;
+  } catch (Throwable $e) {
+    return false;
+  }
+}
+
+function db_api_token_touch(string $id, int $now): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  try {
+    // Throttled by the WHERE: last-used is a display value, not worth a
+    // write per request.
+    $stmt = $pdo->prepare('UPDATE api_tokens SET last_used_at = ?
+      WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)');
+    $stmt->execute([$now, $id, $now - 60]);
+  } catch (Throwable $e) {
+  }
+}
+
+// Audit: who (token), what (action), outcome (result code), when. The table
+// has no column that could hold a subject, recipient or body, by design.
+function db_api_audit_record(?string $tokenId, string $accountKey, string $action, string $result, int $now): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  try {
+    $stmt = $pdo->prepare('INSERT INTO api_audit_log
+      (token_id, account_key, action, result, created_at) VALUES (?, ?, ?, ?, ?)');
+    $stmt->execute([$tokenId, $accountKey, $action, $result, $now]);
+    $stmt = $pdo->prepare('DELETE FROM api_audit_log WHERE created_at < ?');
+    $stmt->execute([$now - 90 * 86400]);
+  } catch (Throwable $e) {
+  }
+}
+
+// --- Send API ledger + throttles (schema v7) ---
+// One row per (account, idempotency key): two accounts may reuse the same
+// invoice number without colliding. The claim is the atomic insert (or the
+// failed -> claimed update): whoever wins it is the only request that may
+// talk to SMTP for that key. $now is injectable so the state machine is
+// testable without sleeping.
+function db_api_send_get(string $accountKey, string $key): ?array
+{
+  $pdo = db_open();
+  if (!$pdo) return null;
+  $stmt = $pdo->prepare('SELECT * FROM api_send_log WHERE account_key = ? AND idempotency_key = ?');
+  $stmt->execute([$accountKey, $key]);
+  $row = $stmt->fetch();
+  return $row ?: null;
+}
+
+function db_api_send_claim(string $accountKey, string $key, string $recipient, string $tokenId, int $now): array
+{
+  $pdo = db_open();
+  if (!$pdo) return ['decision' => 'outcome_unknown', 'row' => null];
+  try {
+    $stmt = $pdo->prepare("INSERT INTO api_send_log
+      (account_key, idempotency_key, token_id, recipient, state, attempts, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'claimed', 1, ?, ?)");
+    $stmt->execute([$accountKey, $key, $tokenId, $recipient, $now, $now]);
+    return ['decision' => 'claim', 'row' => db_api_send_get($accountKey, $key)];
+  } catch (Throwable $e) {
+    // Primary-key conflict: the key already has a history. Fall through.
+  }
+  $row = db_api_send_get($accountKey, $key);
+  $decision = api_send_state_decision($row, $now);
+  if ($decision === 'retry') {
+    $stmt = $pdo->prepare("UPDATE api_send_log
+      SET state = 'claimed', recipient = ?, token_id = ?, attempts = attempts + 1, updated_at = ?
+      WHERE account_key = ? AND idempotency_key = ? AND state = 'failed'");
+    $stmt->execute([$recipient, $tokenId, $now, $accountKey, $key]);
+    if ($stmt->rowCount() === 1) {
+      return ['decision' => 'retry', 'row' => db_api_send_get($accountKey, $key)];
+    }
+    // Lost the race to a concurrent retry; report what the row says now.
+    $row = db_api_send_get($accountKey, $key);
+    $decision = api_send_state_decision($row, $now);
+  }
+  return ['decision' => $decision, 'row' => $row];
+}
+
+// Record a send that provably happened outside the claim path (the key was
+// found in Sent), so later calls answer from the ledger alone.
+function db_api_send_record_sent(string $accountKey, string $key, string $recipient, string $tokenId, int $now): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  $stmt = $pdo->prepare("INSERT INTO api_send_log
+      (account_key, idempotency_key, token_id, recipient, state, filed_in_sent, attempts, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'sent', 1, 0, ?, ?)
+    ON CONFLICT(account_key, idempotency_key) DO UPDATE SET
+      state = 'sent', filed_in_sent = 1, updated_at = excluded.updated_at");
+  $stmt->execute([$accountKey, $key, $tokenId, $recipient, $now, $now]);
+}
+
+function db_api_send_finish(string $accountKey, string $key, string $state, string $messageId, bool $filedInSent, int $now): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  $stmt = $pdo->prepare('UPDATE api_send_log
+    SET state = ?, message_id = ?, filed_in_sent = ?, updated_at = ?
+    WHERE account_key = ? AND idempotency_key = ?');
+  $stmt->execute([$state, $messageId, $filedInSent ? 1 : 0, $now, $accountKey, $key]);
+}
+
+function db_api_attempt_record(string $ip, string $kind, bool $success, int $now, string $tokenId = ''): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  $stmt = $pdo->prepare('INSERT INTO api_attempts (ip, kind, token_id, success, attempted_at) VALUES (?, ?, ?, ?, ?)');
+  $stmt->execute([$ip, $kind, $tokenId, $success ? 1 : 0, $now]);
+  // Opportunistic cleanup, like the login throttle's: a day of rows is all
+  // either window can ever ask about.
+  $stmt = $pdo->prepare('DELETE FROM api_attempts WHERE attempted_at < ?');
+  $stmt->execute([$now - 86400]);
+}
+
+// $ip null counts every address; $success null counts both outcomes;
+// $tokenId null counts every token (the daily send cap passes one token).
+function db_api_attempt_count(?string $ip, string $kind, ?bool $success, int $windowSeconds, int $now, ?string $tokenId = null): int
+{
+  $pdo = db_open();
+  if (!$pdo) return 0;
+  $sql = 'SELECT COUNT(*) AS c FROM api_attempts WHERE kind = ? AND attempted_at >= ?';
+  $args = [$kind, $now - $windowSeconds];
+  if ($ip !== null) {
+    $sql .= ' AND ip = ?';
+    $args[] = $ip;
+  }
+  if ($success !== null) {
+    $sql .= ' AND success = ?';
+    $args[] = $success ? 1 : 0;
+  }
+  if ($tokenId !== null) {
+    $sql .= ' AND token_id = ?';
+    $args[] = $tokenId;
+  }
+  $stmt = $pdo->prepare($sql);
+  $stmt->execute($args);
+  return (int)$stmt->fetch()['c'];
 }
 
 // Map cached message rows onto the shape the list view expects. Pure.
@@ -5397,6 +5728,17 @@ class MailImap
     return array_values(array_map('intval', $res));
   }
 
+  // One message's raw header block, by UID. A header fetch never sets \Seen.
+  // Null when the UID is gone or the fetch failed.
+  public function rawHeaderByUid(int $uid): ?string
+  {
+    if (!$this->conn || $uid < 1) {
+      return null;
+    }
+    $head = @imap_fetchheader($this->conn, $uid, FT_UID);
+    return is_string($head) && $head !== '' ? $head : null;
+  }
+
   /**
    * Fetch a contiguous range as cache rows, in one command.
    * $range is a message-number range by default, or a UID range when $byUid.
@@ -5692,7 +6034,11 @@ function smtp_ok(string $response): bool
 }
 
 // Send a message. Returns true on success. $smtpErr populated on failure.
-function smtp_send($conn, string $from, array $recipients, string $rawMessage, ?string &$smtpErr = null): bool
+// $stage, when given, is set to 'data' once the DATA terminator has been
+// written: a failure after that with an empty $smtpErr (no verdict came
+// back) is ambiguous -- the server may have accepted the message -- while
+// every earlier failure, and an explicit rejection, provably did not send.
+function smtp_send($conn, string $from, array $recipients, string $rawMessage, ?string &$smtpErr = null, ?string &$stage = null): bool
 {
   if (!filter_var($from, FILTER_VALIDATE_EMAIL)) {
     $smtpErr = 'Invalid sender address.';
@@ -5724,6 +6070,7 @@ function smtp_send($conn, string $from, array $recipients, string $rawMessage, ?
     return false;
   }
   fwrite($conn, $rawMessage . "\r\n.\r\n");
+  $stage = 'data';
   $resp = smtp_read_response($conn);
   if (!smtp_ok($resp)) {
     $smtpErr = trim($resp);
@@ -7440,6 +7787,603 @@ function compose_mark_sent(string $composeId): void
   $_SESSION['sent_compose_ids'] = array_slice($_SESSION['sent_compose_ids'], -50, null, true);
 }
 
+// --- Scoped API tokens (?page=apiSend) ---
+// External automation -- first of all a monthly invoice sender -- acts on a
+// mailbox without a browser session.
+// The UX is the one Tasssks users know: tokens are generated in Settings,
+// shown once, listed with last-used, revocable, and Bearer auth needs no
+// session or CSRF. The weaknesses are fixed: tokens are scoped and expiring,
+// creation requires password re-auth, and a token never travels in a URL.
+//
+// The invariant holds: the server stores no usable authentication data. The
+// mail credential sealed in api_tokens is encrypted under a key derived from
+// the token secret itself; the database alone decrypts nothing, and the
+// token alone is a string. Together they are the capability -- which is why
+// the docs insist on a service-limited provider identity per token, a
+// short-ish expiry, and one token per scope.
+// See docs/plans/2026-12-22-api-tokens-send.md.
+
+// The token routes: Bearer-authenticated, session-free, CSRF-free. The
+// bootstrap reads this one list to skip session_start() and the CSRF mint.
+function api_routes(): array
+{
+  return ['apiSend'];
+}
+
+function api_scopes(): array
+{
+  return ['send:invoice'];
+}
+
+// id for lookup, secret for proof. 32 random bytes of secret, base64url.
+function api_token_generate(): array
+{
+  $id = bin2hex(random_bytes(8));
+  $secret = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+  return ['id' => $id, 'secret' => $secret, 'token' => 'emm_' . $id . '_' . $secret];
+}
+
+function api_token_parse(string $token): ?array
+{
+  if (!preg_match('/^emm_([0-9a-f]{16})_([A-Za-z0-9\-_]{40,64})$/', trim($token), $m)) {
+    return null;
+  }
+  return ['id' => $m[1], 'secret' => $m[2]];
+}
+
+function api_token_secret_hash(string $secret): string
+{
+  return hash('sha256', $secret);
+}
+
+// The sealing key: keyed BLAKE2b, with the token secret as the key. The
+// secret is 256 random bits, so a password KDF (Argon2id: 64 MiB and tens of
+// milliseconds per request) would add cost and no strength. The token id is
+// in the message, so a ciphertext row moved under another token opens for
+// nobody. The key is deliberately NOT the stored lookup hash (unkeyed
+// SHA-256): a database leak alone must not decrypt the credential.
+function api_token_derive_key(string $secret, string $id): string
+{
+  return sodium_crypto_generichash('emmmail-api-token-seal:v1:' . $id, $secret,
+    SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
+}
+
+// Seal a small array (the credential) under the token.
+// Stored as base64(nonce || ciphertext), like the body cache.
+function api_token_seal(string $secret, string $id, array $payload): string
+{
+  $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+  $cipher = sodium_crypto_secretbox(
+    (string)json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE),
+    $nonce,
+    api_token_derive_key($secret, $id)
+  );
+  return base64_encode($nonce . $cipher);
+}
+
+function api_token_open(string $secret, string $id, ?string $sealed): ?array
+{
+  if ($sealed === null || $sealed === '') {
+    return null;
+  }
+  $raw = base64_decode($sealed, true);
+  if ($raw === false || strlen($raw) <= SODIUM_CRYPTO_SECRETBOX_NONCEBYTES) {
+    return null;
+  }
+  $nonce = substr($raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+  $cipher = substr($raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+  $plain = @sodium_crypto_secretbox_open($cipher, $nonce, api_token_derive_key($secret, $id));
+  if (!is_string($plain)) {
+    return null;
+  }
+  $decoded = json_decode($plain, true);
+  return is_array($decoded) ? $decoded : null;
+}
+
+function api_token_has_scope(array $token, string $scope): bool
+{
+  return in_array($scope, $token['scopes'] ?? [], true);
+}
+
+// Validate a Settings token-creation request. Pure: $in is the form fields,
+// $ctx carries the account email, the From identities on offer (account +
+// send-as) and now. Returns the scopes, per-scope constraints and expiry to
+// store, or the errors to show. The credential itself is handled by the
+// caller; nothing secret passes through here.
+function api_token_validate_creation(array $in, array $ctx): array
+{
+  $errors = [];
+  $label = trim((string)($in['label'] ?? ''));
+  if ($label === '' || mb_strlen($label) > 80 || preg_match('/[\x00-\x1F\x7F]/', $label)) {
+    $errors[] = 'Give the token a short label (up to 80 characters).';
+  }
+
+  $scopes = array_values(array_unique(array_filter(
+    is_array($in['scopes'] ?? null) ? $in['scopes'] : [],
+    fn($s) => is_string($s)
+  )));
+  if ($scopes === [] || array_diff($scopes, api_scopes()) !== []) {
+    $errors[] = 'Pick at least one known scope.';
+  }
+
+  $expiryDays = (int)($in['expiry_days'] ?? 0);
+  if (!in_array($expiryDays, [30, 90, 180, 365], true)) {
+    $errors[] = 'Pick an expiry: 30, 90, 180 or 365 days. Tokens always expire.';
+  }
+
+  $source = (string)($in['credential_source'] ?? 'session');
+  if (!in_array($source, ['session', 'identity'], true)) {
+    $errors[] = 'Unknown credential source.';
+  }
+  $identityUsername = trim((string)($in['identity_username'] ?? ''));
+  if ($source === 'identity'
+    && ($identityUsername === '' || strlen($identityUsername) > 254
+        || preg_match('/[\x00-\x20\x7F]/', $identityUsername))) {
+    $errors[] = 'Enter the identity username the token should sign in as.';
+  }
+
+  $constraints = [];
+  if (in_array('send:invoice', $scopes, true)) {
+    $from = trim((string)($in['send_from'] ?? ''));
+    $fromMatch = null;
+    foreach ($ctx['identities'] ?? [] as $identity) {
+      if (strcasecmp((string)$identity, $from) === 0) {
+        $fromMatch = (string)$identity;
+        break;
+      }
+    }
+    if ($fromMatch === null) {
+      $errors[] = 'The send From must be your address or a saved send-as address.';
+    }
+    $allowlist = [];
+    foreach (preg_split('/[\r\n,]+/', (string)($in['send_to_allowlist'] ?? '')) ?: [] as $addr) {
+      $addr = trim($addr);
+      if ($addr === '') {
+        continue;
+      }
+      if (!filter_var($addr, FILTER_VALIDATE_EMAIL)) {
+        $errors[] = 'Every allowlisted recipient must be a valid email address.';
+        break;
+      }
+      $allowlist[] = $addr;
+    }
+    if ($allowlist === [] || count($allowlist) > 10) {
+      $errors[] = 'Allowlist between 1 and 10 recipient addresses.';
+    }
+    $daily = (int)($in['send_daily_limit'] ?? 5);
+    if ($daily < 1 || $daily > 50) {
+      $errors[] = 'The daily send limit is between 1 and 50.';
+    }
+    $maxMb = (int)($in['send_max_attachment_mb'] ?? 5);
+    if ($maxMb < 1 || $maxMb * 1024 * 1024 > MAX_ATTACHMENT_SIZE) {
+      $errors[] = 'The attachment cap is between 1 and ' . (int)(MAX_ATTACHMENT_SIZE / 1048576) . ' MiB.';
+    }
+    $constraints['send'] = [
+      'from' => $fromMatch ?? $from,
+      'from_name' => trim((string)($in['send_from_name'] ?? '')),
+      'allowlist' => $allowlist,
+      'daily_limit' => $daily,
+      'max_attachment_bytes' => $maxMb * 1024 * 1024,
+      'sent_folder' => '',
+    ];
+  }
+
+  return [
+    'ok' => $errors === [],
+    'errors' => $errors,
+    'label' => $label,
+    'scopes' => $scopes,
+    'expires_at' => (int)($ctx['now'] ?? time()) + $expiryDays * 86400,
+    'credential_source' => $source,
+    'identity_username' => $identityUsername,
+    'constraints' => $constraints,
+  ];
+}
+
+// Authenticate a Bearer header for one scope. Invalid, expired and revoked
+// are the same generic 401; only a token that proves itself and then lacks
+// the scope earns a 403, so probing learns nothing about which ids exist.
+// On success the credential is decrypted in memory and the binding inside
+// the seal is checked against the row, so a swapped ciphertext fails closed.
+function api_token_authenticate(?string $authHeader, string $scope, int $now): array
+{
+  $fail = fn(int $status, string $error): array => [
+    'ok' => false, 'status' => $status, 'error' => $error,
+    'token' => null, 'credential' => null,
+  ];
+  $ip = client_ip();
+  if (!preg_match('/^Bearer[ \t]+(\S+)$/i', trim((string)$authHeader), $m)) {
+    db_api_attempt_record($ip, 'auth', false, $now);
+    return $fail(401, 'unauthorized');
+  }
+  $parsed = api_token_parse($m[1]);
+  $row = $parsed !== null ? db_api_token_get($parsed['id']) : null;
+  if ($parsed === null || $row === null
+    || !hash_equals((string)$row['secret_hash'], api_token_secret_hash($parsed['secret']))
+    || $row['revoked_at'] !== null
+    || (int)$row['expires_at'] <= $now) {
+    db_api_attempt_record($ip, 'auth', false, $now, $parsed['id'] ?? '');
+    db_api_audit_record($parsed['id'] ?? null, (string)($row['account_key'] ?? ''),
+      'auth:' . $scope, 'unauthorized', $now);
+    return $fail(401, 'unauthorized');
+  }
+  if (!api_token_has_scope($row, $scope)) {
+    db_api_audit_record($row['id'], (string)$row['account_key'], 'auth:' . $scope, 'scope_denied', $now);
+    return $fail(403, 'scope_denied');
+  }
+  $credential = api_token_open($parsed['secret'], $parsed['id'], (string)$row['credential_cipher']);
+  if ($credential === null
+    || ($credential['account_key'] ?? '') !== $row['account_key']
+    || ($credential['username'] ?? '') !== $row['mail_username']
+    || !is_string($credential['password'] ?? null) || $credential['password'] === '') {
+    db_api_audit_record($row['id'], (string)$row['account_key'], 'auth:' . $scope, 'credential_unusable', $now);
+    return $fail(401, 'unauthorized');
+  }
+  db_api_token_touch($row['id'], $now);
+  unset($row['secret_hash'], $row['credential_cipher']);
+  return ['ok' => true, 'status' => 200, 'error' => null,
+          'token' => $row, 'credential' => $credential];
+}
+
+// json_out() with a status and one encode. Mail-derived strings can carry
+// broken UTF-8; substitute rather than emit nothing. Encoding once matters:
+// a payload can carry a base64 attachment, and every extra
+// encode/decode round trip is another full copy in memory.
+function api_json_out(int $status, array $data): void
+{
+  http_response_code($status);
+  header('Cache-Control: no-store');
+  header('Content-Type: application/json; charset=utf-8');
+  echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE);
+  exit;
+}
+
+// Shared gate for the token routes: method, auth-failure throttle, token.
+// Returns the auth array on success; answers and exits otherwise.
+function api_route_auth(string $method, string $scope): array
+{
+  if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== $method) {
+    header('Allow: ' . $method);
+    api_json_out(405, ['ok' => false, 'error' => 'method_not_allowed']);
+  }
+  // No session is wanted here; releasing it keeps a token request from
+  // holding the session lock (or minting a cookie) at all.
+  if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+  }
+  $now = time();
+  if (db_api_attempt_count(client_ip(), 'auth', false, LOGIN_WINDOW_SECONDS, $now) >= LOGIN_MAX_FAILURES) {
+    api_json_out(429, ['ok' => false, 'error' => 'rate_limited']);
+  }
+  $header = (string)($_SERVER['HTTP_AUTHORIZATION']
+    ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+  $auth = api_token_authenticate($header, $scope, $now);
+  if (!$auth['ok']) {
+    api_json_out($auth['status'], ['ok' => false, 'error' => $auth['error']]);
+  }
+  return $auth;
+}
+
+// Read a JSON request body with a size cap. Answers and exits on a bad
+// content type, an oversize body or invalid JSON.
+function api_json_body(int $maxBytes): array
+{
+  $contentType = strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0]));
+  if ($contentType !== 'application/json') {
+    api_json_out(415, ['ok' => false, 'error' => 'unsupported_media_type']);
+  }
+  if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $maxBytes) {
+    api_json_out(413, ['ok' => false, 'error' => 'payload_too_large']);
+  }
+  $raw = (string)file_get_contents('php://input');
+  if (strlen($raw) > $maxBytes) {
+    api_json_out(413, ['ok' => false, 'error' => 'payload_too_large']);
+  }
+  if (trim($raw) === '') {
+    return [];
+  }
+  $data = json_decode($raw, true);
+  if (!is_array($data)) {
+    api_json_out(400, ['ok' => false, 'error' => 'invalid_json']);
+  }
+  return $data;
+}
+
+// An IMAP connection as the token's identity, with the account's folder map
+// applied exactly as imap_for_session() does, so Sent/Drafts/Archive resolve
+// the same way the UI resolves them. Cache writes stay under the bound
+// account_key even when the identity username differs.
+function api_imap_for_token(array $auth): ?MailImap
+{
+  $cfg = $auth['token']['mail_config']['imap'] ?? null;
+  if (!is_array($cfg) || empty($cfg['server'])) {
+    return null;
+  }
+  $imap = new MailImap((string)$cfg['server'], (int)($cfg['port'] ?? 993),
+    (string)$auth['credential']['username'], (string)$auth['credential']['password'],
+    (string)($cfg['enc'] ?? 'ssl'));
+  if (!$imap->isConnected()) {
+    return null;
+  }
+  $folderMap = json_decode(
+    (string)db_get_setting((string)$auth['token']['account_key'], 'protected_folders', '{}'), true);
+  if (is_array($folderMap) && $folderMap !== []) {
+    $imap->setFolderMap($folderMap);
+  }
+  return $imap;
+}
+
+// --- send:invoice ---
+
+// Validate one decoded JSON payload against the token's send constraints.
+// Pure. Unknown fields are refused outright: cc/bcc/from/reply_to are
+// exactly the scope this endpoint does not have.
+function api_send_validate_payload(array $data, array $cfg): array
+{
+  $fail = fn(string $error, int $status): array => ['ok' => false, 'error' => $error, 'status' => $status];
+
+  foreach (array_keys($data) as $key) {
+    if (!in_array($key, ['to', 'subject', 'body', 'idempotency_key', 'attachment'], true)) {
+      return $fail('invalid_payload', 400);
+    }
+  }
+
+  $allowlist = $cfg['allowlist'] ?? [];
+  $to = $data['to'] ?? null;
+  if ($to === null) {
+    if (count($allowlist) !== 1) {
+      return $fail('invalid_payload', 400);
+    }
+    $to = $allowlist[0];
+  } else {
+    if (!is_string($to)) {
+      return $fail('invalid_payload', 400);
+    }
+    $match = null;
+    foreach ($allowlist as $addr) {
+      if (strcasecmp($addr, trim($to)) === 0) {
+        $match = $addr;
+        break;
+      }
+    }
+    if ($match === null) {
+      return $fail('recipient_not_allowed', 403);
+    }
+    $to = $match;
+  }
+
+  $subject = $data['subject'] ?? null;
+  if (!is_string($subject) || trim($subject) === ''
+    || preg_match('/[\x00-\x1F\x7F]/', $subject)
+    || mb_strlen(trim($subject)) > 200) {
+    return $fail('invalid_payload', 400);
+  }
+  $subject = trim($subject);
+
+  $body = $data['body'] ?? null;
+  if (!is_string($body) || trim($body) === '' || strlen($body) > 65536
+    || strpos($body, "\0") !== false) {
+    return $fail('invalid_payload', 400);
+  }
+
+  $key = $data['idempotency_key'] ?? null;
+  if (!is_string($key) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._#\-]{2,63}$/', $key)) {
+    return $fail('invalid_payload', 400);
+  }
+
+  $att = $data['attachment'] ?? null;
+  if (!is_array($att)) {
+    return $fail('invalid_payload', 400);
+  }
+  foreach (array_keys($att) as $attKey) {
+    if (!in_array($attKey, ['filename', 'content_base64'], true)) {
+      return $fail('invalid_payload', 400);
+    }
+  }
+  $filename = $att['filename'] ?? null;
+  if (!is_string($filename) || $filename !== basename($filename)
+    || preg_match('/[\x00-\x1F\x7F"\\\\]/', $filename)
+    || strlen($filename) > 120
+    || !preg_match('/^[^.].*\.pdf$/i', $filename)) {
+    return $fail('invalid_attachment', 400);
+  }
+  $encoded = $att['content_base64'] ?? null;
+  if (!is_string($encoded) || $encoded === '') {
+    return $fail('invalid_attachment', 400);
+  }
+  $bytes = base64_decode($encoded, true);
+  if ($bytes === false || $bytes === '') {
+    return $fail('invalid_attachment', 400);
+  }
+  if (strlen($bytes) > (int)($cfg['max_attachment_bytes'] ?? 0)) {
+    return $fail('attachment_too_large', 413);
+  }
+  if (strpos($bytes, '%PDF-') !== 0
+    || strpos(substr($bytes, -1024), '%%EOF') === false) {
+    return $fail('invalid_attachment', 400);
+  }
+
+  return [
+    'ok' => true,
+    'to' => $to,
+    'subject' => $subject,
+    'body' => $body,
+    'idempotency_key' => $key,
+    'attachment' => ['name' => $filename, 'data' => $bytes],
+  ];
+}
+
+// Every value of one header in a raw header block, folding undone. Pure.
+function raw_header_values(string $head, string $name): array
+{
+  $head = (string)preg_replace('/\r?\n[ \t]+/', ' ', $head);
+  $out = [];
+  foreach (preg_split('/\r?\n/', $head) ?: [] as $line) {
+    $colon = strpos($line, ':');
+    if ($colon !== false && strcasecmp(trim(substr($line, 0, $colon)), $name) === 0) {
+      $out[] = trim(substr($line, $colon + 1));
+    }
+  }
+  return $out;
+}
+
+// Whether the selected folder holds a message stamped with exactly this
+// idempotency key. IMAP TEXT is a substring match over headers AND body, so
+// a hit is only a candidate: key 261221#1 matches a message stamped
+// 261221#10, and any message that merely mentions the key in its text
+// matches too. Treating a candidate as proof answered already_sent -- and
+// spent the key in the ledger -- for an invoice that never went out. Each
+// candidate's header is read and compared exactly, newest first, at most 50.
+// false covers "absent" and "could not tell" alike: c-client reports no
+// match and a failed search the same way, and the ledger is the primary
+// guard either way.
+function api_folder_has_idempotency_key(MailImap $imap, string $key): bool
+{
+  $candidates = $imap->uidSet('TEXT "' . imap_search_query_clean($key) . '"');
+  if (!$candidates) {
+    return false;
+  }
+  rsort($candidates);
+  foreach (array_slice($candidates, 0, 50) as $uid) {
+    $head = $imap->rawHeaderByUid((int)$uid);
+    if ($head !== null
+      && in_array($key, raw_header_values($head, 'X-Emmmail-Idempotency-Key'), true)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What an existing ledger row means for a new request with the same key.
+// Pure. A claim older than the send itself could ever take means the
+// claiming request died somewhere around SMTP: ambiguous, so the key is
+// burned rather than risked. Only 'failed' -- SMTP provably did not accept
+// the message -- may retry.
+function api_send_state_decision(?array $row, int $now): string
+{
+  if ($row === null) {
+    return 'claim';
+  }
+  switch ((string)($row['state'] ?? '')) {
+    case 'sent':
+      return 'already_sent';
+    case 'failed':
+      return 'retry';
+    case 'claimed':
+      return ($now - (int)($row['updated_at'] ?? 0) <= 900) ? 'in_progress' : 'outcome_unknown';
+    default:
+      return 'outcome_unknown';
+  }
+}
+
+// POST ?page=apiSend -- scope send:invoice. Order matters: auth before
+// payload work, the Sent duplicate check and the ledger claim both precede
+// SMTP, and nothing here logs the token, the password or the body.
+function handle_api_send(): void
+{
+  $auth = api_route_auth('POST', 'send:invoice');
+  $token = $auth['token'];
+  $cfg = $token['constraints']['send'] ?? null;
+  if (!is_array($cfg) || empty($cfg['from']) || empty($cfg['allowlist'])) {
+    api_json_out(503, ['ok' => false, 'error' => 'misconfigured']);
+  }
+  $now = time();
+  $accountKey = (string)$token['account_key'];
+  // Base64 inflates by 4/3; the slack covers subject, body and JSON syntax.
+  $data = api_json_body((int)ceil((int)$cfg['max_attachment_bytes'] * 4 / 3) + 262144);
+  $valid = api_send_validate_payload($data, $cfg);
+  if (!$valid['ok']) {
+    db_api_audit_record($token['id'], $accountKey, 'send', $valid['error'], $now);
+    api_json_out($valid['status'], ['ok' => false, 'error' => $valid['error']]);
+  }
+  if (db_api_attempt_count(null, 'send', null, 86400, $now, (string)$token['id'])
+      >= (int)$cfg['daily_limit']) {
+    db_api_audit_record($token['id'], $accountKey, 'send', 'rate_limited', $now);
+    api_json_out(429, ['ok' => false, 'error' => 'rate_limited']);
+  }
+
+  // IMAP first, before any claim: if the mailbox is unreachable nothing has
+  // been recorded and the caller may simply retry later.
+  $imap = api_imap_for_token($auth);
+  if ($imap === null) {
+    db_api_audit_record($token['id'], $accountKey, 'send', 'mail_unavailable', $now);
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  $sentFolder = !empty($cfg['sent_folder']) ? (string)$cfg['sent_folder'] : $imap->findSentFolder();
+
+  // Second duplicate layer, for a lost ledger: the key is stamped on the
+  // message as a header, and only an exact header match counts.
+  if ($sentFolder !== null && $imap->selectFolder($sentFolder)
+      && api_folder_has_idempotency_key($imap, $valid['idempotency_key'])) {
+    db_api_send_record_sent($accountKey, $valid['idempotency_key'], $valid['to'], (string)$token['id'], $now);
+    db_api_audit_record($token['id'], $accountKey, 'send', 'already_sent', $now);
+    api_json_out(409, ['ok' => false, 'error' => 'already_sent']);
+  }
+
+  $claim = db_api_send_claim($accountKey, $valid['idempotency_key'], $valid['to'], (string)$token['id'], $now);
+  if ($claim['decision'] !== 'claim' && $claim['decision'] !== 'retry') {
+    db_api_audit_record($token['id'], $accountKey, 'send', $claim['decision'], $now);
+    api_json_out(409, ['ok' => false, 'error' => $claim['decision']]);
+  }
+  db_api_attempt_record(client_ip(), 'send', true, $now, (string)$token['id']);
+
+  $raw = smtp_build_raw_message(
+    (string)$cfg['from'],
+    $valid['to'],
+    $valid['subject'],
+    md_email_html($valid['body']),
+    (string)($cfg['from_name'] ?? ''),
+    [['name' => $valid['attachment']['name'], 'data' => $valid['attachment']['data'],
+      'type' => 'application/pdf']],
+    '',
+    '',
+    '',
+    '',
+    textBody: $valid['body']
+  );
+  $raw = api_raw_with_idempotency_key($raw, $valid['idempotency_key']);
+  $messageId = api_message_id_from_raw($raw) ?? '';
+
+  $smtpCfg = $token['mail_config']['smtp'] ?? [];
+  $smtpErr = null;
+  $smtp = smtp_connect((string)($smtpCfg['server'] ?? ''), (int)($smtpCfg['port'] ?? 587),
+    (string)$auth['credential']['username'], (string)$auth['credential']['password'],
+    $smtpErr, (string)($smtpCfg['enc'] ?? 'tls'));
+  if (!$smtp) {
+    db_api_send_finish($accountKey, $valid['idempotency_key'], 'failed', '', false, time());
+    db_api_audit_record($token['id'], $accountKey, 'send', 'send_failed', time());
+    api_json_out(502, ['ok' => false, 'error' => 'send_failed']);
+  }
+  $stage = null;
+  $sent = smtp_send($smtp, (string)$cfg['from'], [$valid['to']], $raw, $smtpErr, $stage);
+  smtp_disconnect($smtp);
+  if (!$sent) {
+    if ($stage === 'data' && trim((string)$smtpErr) === '') {
+      // The terminator went out and no verdict came back. The invoice may
+      // be delivered; burn the key instead of inviting a duplicate.
+      db_api_send_finish($accountKey, $valid['idempotency_key'], 'unknown', $messageId, false, time());
+      db_api_audit_record($token['id'], $accountKey, 'send', 'outcome_unknown', time());
+      api_json_out(502, ['ok' => false, 'error' => 'outcome_unknown']);
+    }
+    db_api_send_finish($accountKey, $valid['idempotency_key'], 'failed', '', false, time());
+    db_api_audit_record($token['id'], $accountKey, 'send', 'send_failed', time());
+    api_json_out(502, ['ok' => false, 'error' => 'send_failed']);
+  }
+
+  $filed = false;
+  if ($sentFolder !== null) {
+    $filed = $imap->appendToFolder($sentFolder, $raw, '\\Seen');
+  }
+  db_api_send_finish($accountKey, $valid['idempotency_key'], 'sent', $messageId, $filed, time());
+  db_api_audit_record($token['id'], $accountKey, 'send', 'ok', time());
+  api_json_out(200, [
+    'ok' => true,
+    'message_id' => $messageId,
+    'filed_in_sent' => $filed,
+    'idempotency_key' => $valid['idempotency_key'],
+  ]);
+}
+
 /**
  * Save a queued message to Drafts and say where to open it. Used when the user
  * presses Undo, and when a flush fails, so the text is never lost.
@@ -8159,6 +9103,125 @@ function handle_settings(): void
       flash_set('success', 'Local cache cleared.');
       redirect('?page=settings');
     }
+    // API tokens: create/revoke branch before the monolithic save below,
+    // which would otherwise wipe every setting absent from this POST.
+    if (!empty($_POST['create_api_token']) || !empty($_POST['revoke_api_token'])) {
+      if (!empty($_POST['revoke_api_token'])) {
+        $revoked = db_api_token_revoke((string)($_POST['token_id'] ?? ''), $me, time());
+        if ($revoked) {
+          db_api_audit_record((string)($_POST['token_id'] ?? ''), $me, 'token:revoke', 'ok', time());
+        }
+        flash_set($revoked ? 'success' : 'error',
+          $revoked ? 'API token revoked.' : 'That token could not be revoked.');
+        redirect('?page=settings');
+      }
+      // Step-up: every token seals a credential, so creation always asks
+      // for the current password again -- a hijacked session alone must not
+      // mint persistent access. Compared in constant time against the
+      // session copy; failures throttle in the API bucket, never the login
+      // bucket, so guessing here cannot lock the human out of sign-in.
+      $now = time();
+      if (db_api_attempt_count(client_ip(), 'token_create', false, LOGIN_WINDOW_SECONDS, $now)
+          >= LOGIN_MAX_FAILURES) {
+        flash_set('error', 'Too many failed attempts. Wait a few minutes and try again.');
+        redirect('?page=settings');
+      }
+      $sessionPassword = session_decrypt((string)($_SESSION['pass'] ?? ''));
+      $currentPassword = (string)($_POST['current_password'] ?? '');
+      if ($sessionPassword === '' || !hash_equals($sessionPassword, $currentPassword)) {
+        db_api_attempt_record(client_ip(), 'token_create', false, $now);
+        flash_set('error', 'Current password did not match. No token was created.');
+        redirect('?page=settings');
+      }
+      $identities = send_as_identities($me, current_email());
+      $valid = api_token_validate_creation([
+        'label' => $_POST['token_label'] ?? '',
+        'scopes' => is_array($_POST['token_scopes'] ?? null) ? $_POST['token_scopes'] : [],
+        'expiry_days' => $_POST['token_expiry_days'] ?? 0,
+        'credential_source' => $_POST['credential_source'] ?? 'session',
+        'identity_username' => $_POST['identity_username'] ?? '',
+        'send_from' => $_POST['send_from'] ?? '',
+        'send_from_name' => $_POST['send_from_name'] ?? '',
+        'send_to_allowlist' => $_POST['send_to_allowlist'] ?? '',
+        'send_daily_limit' => $_POST['send_daily_limit'] ?? 5,
+        'send_max_attachment_mb' => $_POST['send_max_attachment_mb'] ?? 5,
+      ], [
+        'account_email' => (string)current_email(),
+        'identities' => array_column($identities, 'address'),
+        'now' => $now,
+      ]);
+      if (!$valid['ok']) {
+        flash_set('error', implode(' ', $valid['errors']));
+        redirect('?page=settings');
+      }
+      // Credential: the session password, or a separately entered provider
+      // identity (service-limited, revocable) validated against IMAP --
+      // and SMTP too for a send token -- before anything is sealed. Hosts
+      // come from the session config, never from the form.
+      $mailConfig = session_mail_config();
+      if (empty($mailConfig['imap']['server']) || empty($mailConfig['smtp']['server'])) {
+        $mailConfig = ['imap' => imap_config(), 'smtp' => smtp_config()];
+      }
+      $username = (string)current_email();
+      $password = $sessionPassword;
+      if ($valid['credential_source'] === 'identity') {
+        $username = $valid['identity_username'];
+        $password = (string)($_POST['identity_password'] ?? '');
+        $probe = new MailImap((string)$mailConfig['imap']['server'],
+          (int)$mailConfig['imap']['port'], $username, $password,
+          (string)$mailConfig['imap']['enc']);
+        $imapOk = $probe->isConnected();
+        if ($imapOk) {
+          $probe->disconnect();
+        }
+        $smtpOk = true;
+        if ($imapOk && in_array('send:invoice', $valid['scopes'], true)) {
+          $smtpErr = null;
+          $smtp = smtp_connect((string)$mailConfig['smtp']['server'],
+            (int)$mailConfig['smtp']['port'], $username, $password, $smtpErr,
+            (string)$mailConfig['smtp']['enc']);
+          $smtpOk = (bool)$smtp;
+          if ($smtp) {
+            smtp_disconnect($smtp);
+          }
+        }
+        if (!$imapOk || !$smtpOk) {
+          db_api_attempt_record(client_ip(), 'token_create', false, $now);
+          flash_set('error', 'The identity could not sign in. No token was created.');
+          redirect('?page=settings');
+        }
+      }
+      $gen = api_token_generate();
+      $created = db_api_token_create([
+        'id' => $gen['id'],
+        'secret_hash' => api_token_secret_hash($gen['secret']),
+        'account_key' => $me,
+        'account_email' => (string)current_email(),
+        'label' => $valid['label'],
+        'scopes' => $valid['scopes'],
+        'constraints' => $valid['constraints'],
+        'mail_username' => $username,
+        'mail_config' => $mailConfig,
+        'credential_cipher' => api_token_seal($gen['secret'], $gen['id'], [
+          'username' => $username,
+          'password' => $password,
+          'account_key' => $me,
+        ]),
+        'created_at' => $now,
+        'expires_at' => $valid['expires_at'],
+      ]);
+      if (!$created) {
+        flash_set('error', 'The token could not be stored. Nothing was created.');
+        redirect('?page=settings');
+      }
+      db_api_audit_record($gen['id'], $me, 'token:create', 'ok', $now);
+      // Shown exactly once: parked encrypted in the session for the next
+      // Settings render, which unsets it. Never in flash (auto-dismissing),
+      // never stored server-side beyond this.
+      $_SESSION['new_api_token'] = session_encrypt($gen['token']);
+      flash_set('success', 'API token created. Copy it now: it is shown only once.');
+      redirect('?page=settings');
+    }
     $perPage = (int)($_POST['emails_per_page'] ?? DEFAULT_EMAILS_PER_PAGE);
     $perPage = max(5, min(200, $perPage));
     $displayName = trim($_POST['display_name'] ?? '');
@@ -8212,6 +9275,12 @@ function handle_settings(): void
     ? ['mode' => 'quota'] + $quota
     : ['mode' => 'cache', 'reason' => storage_cache_reason($probed, $hadConnection)]
     + db_cached_storage($me);
+  // One-shot: the just-created token, shown on this render and no other.
+  $newApiToken = '';
+  if (!empty($_SESSION['new_api_token'])) {
+    $newApiToken = session_decrypt((string)$_SESSION['new_api_token']);
+    unset($_SESSION['new_api_token']);
+  }
   render_settings([
     'emails_per_page' => (int)user_setting('emails_per_page', DEFAULT_EMAILS_PER_PAGE),
     'display_name'    => (string)user_setting('display_name', strstr((string)current_email(), '@', true) ?: (string)current_email()),
@@ -8238,6 +9307,9 @@ function handle_settings(): void
     'cached_bodies'   => db_body_stats($me)['count'],
     'cached_body_bytes' => db_body_stats($me)['bytes'],
     'storage' => $storage,
+    'api_tokens' => db_api_tokens_for_account($me),
+    'new_api_token' => $newApiToken,
+    'identities' => send_as_identities($me, current_email()),
     'csrf'            => csrf_page_token(),
   ]);
 }
@@ -14048,6 +15120,113 @@ function view_storage_card(array $s): string
   return $h . '</div></div></div>';
 }
 
+// The API tokens card. Tokens are generated here, shown only once, listed
+// with last-used and revocable -- the Tasssks shape -- but each token is
+// scoped and expiring, and creation asks for the current password again.
+function view_api_tokens_card(array $d): string
+{
+  $csrf = h($d['csrf'] ?? '');
+  $h = '<div class="card cache-card api-tokens-card">'
+    . '<h2 class="settings-sub">API tokens</h2>'
+    . '<div class="settings-note">Tokens let an external tool act on this mailbox without a '
+    . 'browser session, like API tokens in Tasssks. '
+    . 'Create <strong>one token per scope</strong>, give it the shortest expiry that works, '
+    . 'and prefer a separate, service-limited provider identity over your main password: '
+    . 'the token together with this server\'s database can decrypt the credential it seals, '
+    . 'so either half alone must be useless. A token is <strong>shown only once</strong>, '
+    . 'at creation; the server keeps only its hash.</div>';
+
+  if (!empty($d['new_api_token'])) {
+    $h .= '<div class="form-group"><label>Your new token -- copy it now, it is shown only once</label>'
+      . '<input type="text" readonly value="' . h($d['new_api_token']) . '" '
+      . 'onclick="this.select()" autocomplete="off"></div>';
+  }
+
+  $tokens = $d['api_tokens'] ?? [];
+  if ($tokens !== []) {
+    $h .= '<div class="api-token-list">';
+    foreach ($tokens as $t) {
+      $status = $t['revoked_at'] !== null ? 'revoked'
+        : ((int)$t['expires_at'] <= time() ? 'expired' : 'active');
+      $h .= '<div class="cache-row"><div class="cache-info">'
+        . '<strong>' . h($t['label']) . '</strong> '
+        . '<span class="settings-note">' . h(implode(', ', $t['scopes'])) . ' &middot; '
+        . h($status) . ' &middot; signs in as ' . h($t['mail_username']) . '<br>'
+        . 'Created ' . h(date('Y-m-d', (int)$t['created_at']))
+        . ' &middot; expires ' . h(date('Y-m-d', (int)$t['expires_at']))
+        . ' &middot; last used ' . ($t['last_used_at'] ? h(relative_time((int)$t['last_used_at'], time())) : 'never')
+        . '</span></div>';
+      if ($status === 'active') {
+        $h .= '<div class="cache-action"><form method="POST" action="?page=settings">'
+          . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+          . '<input type="hidden" name="revoke_api_token" value="1">'
+          . '<input type="hidden" name="token_id" value="' . h($t['id']) . '">'
+          . '<button class="btn btn-pill btn-danger-soft" type="submit">Revoke</button>'
+          . '</form></div>';
+      }
+      $h .= '</div>';
+    }
+    $h .= '</div>';
+  }
+
+  $scopeOptions = [
+    'send:invoice' => 'Send invoice (one fixed From, allowlisted recipients, PDF only)',
+  ];
+  $h .= '<form method="POST" action="?page=settings">'
+    . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
+    . '<input type="hidden" name="create_api_token" value="1">'
+    . '<div class="form-group"><label>Label</label>'
+    . '<input type="text" name="token_label" maxlength="80" placeholder="e.g. Monthly invoice sender" required></div>'
+    . '<div class="form-group"><label>Scopes (one token per scope is the safe shape)</label>';
+  foreach ($scopeOptions as $scope => $text) {
+    $h .= '<label class="settings-note" style="display:block">'
+      . '<input type="checkbox" name="token_scopes[]" value="' . h($scope) . '"> '
+      . '<code>' . h($scope) . '</code> -- ' . h($text) . '</label>';
+  }
+  $h .= '</div>'
+    . '<div class="form-group"><label>Expires after</label>'
+    . '<select name="token_expiry_days">'
+    . '<option value="30">30 days</option><option value="90" selected>90 days</option>'
+    . '<option value="180">180 days</option><option value="365">365 days</option></select></div>'
+    . '<div class="form-group"><label>Credential the token seals</label>'
+    . '<label class="settings-note" style="display:block">'
+    . '<input type="radio" name="credential_source" value="identity" checked> '
+    . 'A separate provider identity (recommended: service-limited and revocable on its own)</label>'
+    . '<label class="settings-note" style="display:block">'
+    . '<input type="radio" name="credential_source" value="session"> '
+    . 'My main account password</label></div>'
+    . '<div class="form-group"><label>Identity username</label>'
+    . '<input type="text" name="identity_username" autocomplete="off" '
+    . 'placeholder="identity@example.com"></div>'
+    . '<div class="form-group"><label>Identity password</label>'
+    . '<input type="password" name="identity_password" autocomplete="new-password"></div>'
+    . '<div class="settings-note">The identity must belong to this same mailbox. It is checked '
+    . 'against the mail server before the token is created, then stored only encrypted under '
+    . 'the token itself.</div>'
+    . '<div class="form-group"><label>Send: From (send:invoice scope)</label>'
+    . '<select name="send_from">';
+  foreach ($d['identities'] ?? [] as $identity) {
+    $h .= '<option value="' . h($identity['address']) . '">' . h(identity_option_label($identity)) . '</option>';
+  }
+  $h .= '</select></div>'
+    . '<div class="form-group"><label>Send: From name</label>'
+    . '<input type="text" name="send_from_name" placeholder="Example Billing"></div>'
+    . '<div class="form-group"><label>Send: recipient allowlist (one per line)</label>'
+    . '<textarea name="send_to_allowlist" rows="2" placeholder="client@example.org"></textarea></div>'
+    . '<div class="form-group"><label>Send: daily limit</label>'
+    . '<input type="number" name="send_daily_limit" min="1" max="50" value="5"></div>'
+    . '<div class="form-group"><label>Send: attachment cap (MiB)</label>'
+    . '<input type="number" name="send_max_attachment_mb" min="1" max="10" value="5"></div>'
+    . '<div class="form-group"><label>Current password (required to create a token)</label>'
+    . '<input type="password" name="current_password" autocomplete="current-password" required></div>'
+    . '<div class="form-actions"><button class="btn btn-primary" type="submit">Create token</button></div>'
+    . '</form>'
+    . '<div class="settings-note">Keep a token in the caller\'s secret store and send it in the '
+    . '<code>Authorization: Bearer</code> header -- never in a URL.</div>'
+    . '</div>';
+  return $h;
+}
+
 function view_settings(array $d): string
 {
   $h = '<div class="card"><h1>Settings</h1>';
@@ -14174,6 +15353,7 @@ function view_settings(array $d): string
     . '<button class="btn btn-pill btn-danger-soft" type="submit">' . icon('trash') . ' Clear local cache</button>'
     . '</form></div></div>'
     . '</div>'
+    . view_api_tokens_card($d)
     // The "This browser" card. js_inline() removes it where notifications cannot
     // work at all (no API, or not a secure context), so the button it holds is
     // never a switch that does nothing.
@@ -14193,8 +15373,11 @@ function view_settings(array $d): string
 // [10] Router/bootstrap ------------------------------------------------------
 if (defined('EMMMAIL_TESTING')) return; // tests require this file only
 
-// Expose the CSRF token to the page for inline forms/JS.
-csrf_page_token();
+// Expose the CSRF token to the page for inline forms/JS. The token API is
+// Bearer-authenticated and session-free, so it mints no CSRF token.
+if (!in_array($_GET['page'] ?? '', api_routes(), true)) {
+  csrf_page_token();
+}
 
 $page = $_GET['page'] ?? '';
 
@@ -14296,6 +15479,9 @@ switch ($page) {
     break;
   case 'contacts':
     handle_contacts_api();
+    break;
+  case 'apiSend':
+    handle_api_send();
     break;
   default:
     http_response_code(404);
