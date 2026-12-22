@@ -70,7 +70,7 @@ define('DEFAULT_SHOW_REMOTE_IMAGES', '0');
 define('LOGIN_MAX_FAILURES', 5);
 define('LOGIN_WINDOW_SECONDS', 900);       // 15 min
 define('SEARCH_CACHE_TTL_SECONDS', 604800); // 7 days
-define('SCHEMA_VERSION', 7);               // see db_migration_step()
+define('SCHEMA_VERSION', 8);               // see db_migration_step()
 define('FOLDER_LIST_TTL_SECONDS', 900);    // 15 min; LIST rarely changes
 define('UNDO_FLUSH_TRIES', 3);             // a queued message that can be neither sent nor saved
 define('SYNC_FULL_INTERVAL_SECONDS', 300); // flag reconcile cadence; STATUS catches arrivals, expunges and reads
@@ -135,9 +135,10 @@ session_set_cookie_params([
   'httponly' => true,
   'samesite' => 'Strict',
 ]);
-// The token API routes are session-free: no cookie is minted and no session
-// lock is taken for them. api_routes() is the one list.
-if (!in_array($_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();
+// The token API routes and the CLI worker are session-free: no cookie is
+// minted and no session lock is taken for them. api_routes() is the one list.
+$isWorkerCli = PHP_SAPI === 'cli' && (($argv[1] ?? '') === 'worker');
+if (!$isWorkerCli && !in_array($_GET['page'] ?? '', api_routes(), true) && session_status() === PHP_SESSION_NONE) session_start();
 
 // Cap TCP/connection timeouts so a slow or unreachable mail server fails fast
 // instead of hanging the request (and crashing PHP at shutdown).
@@ -2208,6 +2209,20 @@ function db_migration_step(PDO $pdo, int $version): void
     )");
       break;
 
+    case 8:
+      // The optional sync worker and the assistant API. body_key_cipher is
+      // the body-cache key, sealed under the token exactly like the
+      // credential, and only when the user ticks it at creation.
+      // api_sync_leases keeps the UI poll and a worker from reconciling the
+      // same cache at once.
+      $pdo->exec("ALTER TABLE api_tokens ADD COLUMN body_key_cipher TEXT");
+      $pdo->exec("CREATE TABLE IF NOT EXISTS api_sync_leases (
+        account_key TEXT PRIMARY KEY,
+        owner       TEXT NOT NULL,
+        expires_at  INTEGER NOT NULL
+    )");
+      break;
+
     default:
       throw new RuntimeException('Unknown schema migration step: ' . $version);
   }
@@ -3494,9 +3509,9 @@ function db_api_token_create(array $row): bool
   try {
     $stmt = $pdo->prepare('INSERT INTO api_tokens
       (id, secret_hash, account_key, account_email, label, scopes, constraints,
-       mail_username, mail_config, credential_cipher,
+       mail_username, mail_config, credential_cipher, body_key_cipher,
        created_at, expires_at, last_used_at, revoked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)');
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)');
     $stmt->execute([
       $row['id'], $row['secret_hash'], $row['account_key'], $row['account_email'],
       $row['label'],
@@ -3505,6 +3520,7 @@ function db_api_token_create(array $row): bool
       $row['mail_username'],
       json_encode($row['mail_config']),
       $row['credential_cipher'],
+      $row['body_key_cipher'] ?? null,
       (int)$row['created_at'], (int)$row['expires_at'],
     ]);
     return true;
@@ -3570,7 +3586,7 @@ function db_api_token_revoke(string $id, string $accountKey, int $now): bool
   if (!$pdo) return false;
   try {
     $stmt = $pdo->prepare("UPDATE api_tokens
-      SET revoked_at = ?, credential_cipher = ''
+      SET revoked_at = ?, credential_cipher = '', body_key_cipher = NULL
       WHERE id = ? AND account_key = ? AND revoked_at IS NULL");
     $stmt->execute([$now, $id, $accountKey]);
     return $stmt->rowCount() === 1;
@@ -3605,6 +3621,39 @@ function db_api_audit_record(?string $tokenId, string $accountKey, string $actio
     $stmt->execute([$tokenId, $accountKey, $action, $result, $now]);
     $stmt = $pdo->prepare('DELETE FROM api_audit_log WHERE created_at < ?');
     $stmt->execute([$now - 90 * 86400]);
+  } catch (Throwable $e) {
+  }
+}
+
+// --- Sync lease (schema v8) ---
+// One reconciler per account at a time: the UI poll and a worker must not
+// reconcile the same cache concurrently. The lease is a row with an expiry,
+// taken with a conditional upsert so exactly one contender wins; a crashed
+// holder's lease simply ages out.
+function db_api_sync_lease_acquire(string $accountKey, string $owner, int $now, int $ttl): bool
+{
+  $pdo = db_open();
+  if (!$pdo) return false;
+  try {
+    $stmt = $pdo->prepare('INSERT INTO api_sync_leases (account_key, owner, expires_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(account_key) DO UPDATE SET owner = excluded.owner,
+        expires_at = excluded.expires_at
+      WHERE api_sync_leases.expires_at <= ? OR api_sync_leases.owner = excluded.owner');
+    $stmt->execute([$accountKey, $owner, $now + $ttl, $now]);
+    return $stmt->rowCount() === 1;
+  } catch (Throwable $e) {
+    return false;
+  }
+}
+
+function db_api_sync_lease_release(string $accountKey, string $owner): void
+{
+  $pdo = db_open();
+  if (!$pdo) return;
+  try {
+    $stmt = $pdo->prepare('DELETE FROM api_sync_leases WHERE account_key = ? AND owner = ?');
+    $stmt->execute([$accountKey, $owner]);
   } catch (Throwable $e) {
   }
 }
@@ -3986,6 +4035,17 @@ function imap_folder_name_is_safe(string $folder): bool
 function imap_search_query_clean(string $query): string
 {
   return (string)preg_replace('/[\x00-\x1F\x7F"\\\\]/', '', $query);
+}
+
+// The sync_request() shape for a folder the poll did not sync because a
+// worker holds the account's sync lease: the cached state, flagged skipped.
+// Pure.
+function sync_skipped_result(?array $state): array
+{
+  return ['ok' => true, 'skipped' => true, 'changed' => 0, 'arrivals' => 0,
+          'unread' => $state['unseen'] ?? null, 'total' => $state['total'] ?? null,
+          'last_sync_ts' => (int)($state['last_sync_ts'] ?? 0),
+          'reason' => 'worker-syncing', 'error' => null];
 }
 
 // Drive one sync for the sync endpoint. Separate from handle_sync() so it can be
@@ -7787,9 +7847,9 @@ function compose_mark_sent(string $composeId): void
   $_SESSION['sent_compose_ids'] = array_slice($_SESSION['sent_compose_ids'], -50, null, true);
 }
 
-// --- Scoped API tokens (?page=apiSend) ---
-// External automation -- first of all a monthly invoice sender -- acts on a
-// mailbox without a browser session.
+// --- Scoped API tokens (?page=apiSend / apiSync / apiRead / apiOrganize / apiDraft) ---
+// External automation -- a monthly invoice sender, an optional sync worker,
+// an assistant checking mail -- acts on a mailbox without a browser session.
 // The UX is the one Tasssks users know: tokens are generated in Settings,
 // shown once, listed with last-used, revocable, and Bearer auth needs no
 // session or CSRF. The weaknesses are fixed: tokens are scoped and expiring,
@@ -7807,12 +7867,12 @@ function compose_mark_sent(string $composeId): void
 // bootstrap reads this one list to skip session_start() and the CSRF mint.
 function api_routes(): array
 {
-  return ['apiSend'];
+  return ['apiSend', 'apiSync', 'apiRead', 'apiOrganize', 'apiDraft'];
 }
 
 function api_scopes(): array
 {
-  return ['send:invoice'];
+  return ['send:invoice', 'sync', 'read', 'read:attachments', 'organize', 'draft'];
 }
 
 // id for lookup, secret for proof. 32 random bytes of secret, base64url.
@@ -7848,7 +7908,7 @@ function api_token_derive_key(string $secret, string $id): string
     SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
 }
 
-// Seal a small array (the credential) under the token.
+// Seal a small array (the credential, or the body key) under the token.
 // Stored as base64(nonce || ciphertext), like the body cache.
 function api_token_seal(string $secret, string $id, array $payload): string
 {
@@ -7904,6 +7964,12 @@ function api_token_validate_creation(array $in, array $ctx): array
   )));
   if ($scopes === [] || array_diff($scopes, api_scopes()) !== []) {
     $errors[] = 'Pick at least one known scope.';
+  }
+  if (in_array('read:attachments', $scopes, true) && !in_array('read', $scopes, true)) {
+    $errors[] = 'Attachment download needs the read scope too.';
+  }
+  if (in_array('read:attachments', $scopes, true) && empty($in['read_live'])) {
+    $errors[] = 'Attachment download needs live fetch: attachment bytes are never cached.';
   }
 
   $expiryDays = (int)($in['expiry_days'] ?? 0);
@@ -7967,6 +8033,31 @@ function api_token_validate_creation(array $in, array $ctx): array
       'sent_folder' => '',
     ];
   }
+  if (in_array('sync', $scopes, true)) {
+    $constraints['sync'] = ['allow_force' => !empty($in['sync_allow_force'])];
+  }
+  $readFolders = [];
+  foreach (preg_split('/\r\n|\r|\n/', (string)($in['read_folders'] ?? '')) ?: [] as $folder) {
+    $folder = trim($folder);
+    if ($folder === '') {
+      continue;
+    }
+    if (!imap_folder_name_is_safe($folder)) {
+      $errors[] = 'A folder name in the read allowlist is not usable.';
+      break;
+    }
+    $readFolders[] = $folder;
+  }
+  if (in_array('read', $scopes, true) || in_array('organize', $scopes, true)) {
+    $constraints['read'] = ['live' => !empty($in['read_live']), 'folders' => $readFolders];
+    $constraints['organize'] = ['folders' => $readFolders];
+  }
+  if (in_array('draft', $scopes, true)) {
+    $constraints['draft'] = [
+      'from' => (string)($ctx['account_email'] ?? ''),
+      'from_name' => trim((string)($in['send_from_name'] ?? '')),
+    ];
+  }
 
   return [
     'ok' => $errors === [],
@@ -7977,19 +8068,21 @@ function api_token_validate_creation(array $in, array $ctx): array
     'credential_source' => $source,
     'identity_username' => $identityUsername,
     'constraints' => $constraints,
+    'include_body_key' => !empty($in['include_body_key']),
   ];
 }
 
 // Authenticate a Bearer header for one scope. Invalid, expired and revoked
 // are the same generic 401; only a token that proves itself and then lacks
 // the scope earns a 403, so probing learns nothing about which ids exist.
-// On success the credential is decrypted in memory and the binding inside
-// the seal is checked against the row, so a swapped ciphertext fails closed.
+// On success the credential (and body key, when sealed) are decrypted in
+// memory and the binding inside the seal is checked against the row, so a
+// swapped ciphertext fails closed.
 function api_token_authenticate(?string $authHeader, string $scope, int $now): array
 {
   $fail = fn(int $status, string $error): array => [
     'ok' => false, 'status' => $status, 'error' => $error,
-    'token' => null, 'credential' => null,
+    'token' => null, 'credential' => null, 'body_key' => null,
   ];
   $ip = client_ip();
   if (!preg_match('/^Bearer[ \t]+(\S+)$/i', trim((string)$authHeader), $m)) {
@@ -8019,10 +8112,18 @@ function api_token_authenticate(?string $authHeader, string $scope, int $now): a
     db_api_audit_record($row['id'], (string)$row['account_key'], 'auth:' . $scope, 'credential_unusable', $now);
     return $fail(401, 'unauthorized');
   }
+  $bodyKey = null;
+  if (!empty($row['body_key_cipher'])) {
+    $sealed = api_token_open($parsed['secret'], $parsed['id'], (string)$row['body_key_cipher']);
+    $candidate = is_array($sealed) ? base64_decode((string)($sealed['body_key'] ?? ''), true) : false;
+    if (is_string($candidate) && strlen($candidate) === SODIUM_CRYPTO_SECRETBOX_KEYBYTES) {
+      $bodyKey = $candidate;
+    }
+  }
   db_api_token_touch($row['id'], $now);
-  unset($row['secret_hash'], $row['credential_cipher']);
+  unset($row['secret_hash'], $row['credential_cipher'], $row['body_key_cipher']);
   return ['ok' => true, 'status' => 200, 'error' => null,
-          'token' => $row, 'credential' => $credential];
+          'token' => $row, 'credential' => $credential, 'body_key' => $bodyKey];
 }
 
 // json_out() with a status and one encode. Mail-derived strings can carry
@@ -8062,6 +8163,19 @@ function api_route_auth(string $method, string $scope): array
     api_json_out($auth['status'], ['ok' => false, 'error' => $auth['error']]);
   }
   return $auth;
+}
+
+// Per-token hourly cap for the assistant and sync scopes. Recorded before
+// the work, so a failing backend still counts against the caller.
+function api_rate_limit(array $auth, string $kind, int $perHour): void
+{
+  $now = time();
+  $tokenId = (string)$auth['token']['id'];
+  if (db_api_attempt_count(null, $kind, null, 3600, $now, $tokenId) >= $perHour) {
+    db_api_audit_record($tokenId, (string)$auth['token']['account_key'], $kind, 'rate_limited', $now);
+    api_json_out(429, ['ok' => false, 'error' => 'rate_limited']);
+  }
+  db_api_attempt_record(client_ip(), $kind, true, $now, $tokenId);
 }
 
 // Read a JSON request body with a size cap. Answers and exits on a bad
@@ -8111,6 +8225,32 @@ function api_imap_for_token(array $auth): ?MailImap
     $imap->setFolderMap($folderMap);
   }
   return $imap;
+}
+
+function api_folder_map(array $auth): ?array
+{
+  $map = json_decode(
+    (string)db_get_setting((string)$auth['token']['account_key'], 'protected_folders', '{}'), true);
+  return is_array($map) && $map !== [] ? $map : null;
+}
+
+// A folder against a token's folder allowlist: the allowlisted spelling
+// when it matches (case-insensitively, like folder_move_check() and every
+// other folder comparison here), null when it does not. An empty allowlist
+// allows every folder, as the name as given. Pure. Every allowlist check --
+// read, the folders listing, organize source and destination -- goes through
+// here, so they cannot disagree on case again.
+function api_folder_allowed(string $folder, array $allowed): ?string
+{
+  if ($allowed === []) {
+    return $folder;
+  }
+  foreach ($allowed as $name) {
+    if (strcasecmp((string)$name, $folder) === 0) {
+      return (string)$name;
+    }
+  }
+  return null;
 }
 
 // --- send:invoice ---
@@ -8382,6 +8522,731 @@ function handle_api_send(): void
     'filed_in_sent' => $filed,
     'idempotency_key' => $valid['idempotency_key'],
   ]);
+}
+
+// --- sync (optional worker) ---
+
+function api_sync_validate_payload(?array $data): array
+{
+  $data = $data ?? [];
+  foreach (array_keys($data) as $key) {
+    if ($key !== 'force') {
+      return ['ok' => false, 'error' => 'invalid_payload', 'force' => false];
+    }
+  }
+  if (isset($data['force']) && !is_bool($data['force'])) {
+    return ['ok' => false, 'error' => 'invalid_payload', 'force' => false];
+  }
+  return ['ok' => true, 'error' => null, 'force' => !empty($data['force'])];
+}
+
+// One worker sync pass for an authenticated sync token: INBOX + Sent +
+// counts sweep, cache written under the bound account_key, body prefetch
+// only when the token carries the body key. Answers counts/status only --
+// no message content ever leaves through this route. Shared by the HTTP
+// route and the CLI worker so both behave identically.
+function api_sync_run(array $auth, bool $force): array
+{
+  $token = $auth['token'];
+  $accountKey = (string)$token['account_key'];
+  $now = time();
+  $allowForce = !empty($token['constraints']['sync']['allow_force']);
+  $force = $force && $allowForce;
+
+  $owner = 'token:' . $token['id'] . ':' . bin2hex(random_bytes(4));
+  if (!db_api_sync_lease_acquire($accountKey, $owner, $now, 180)) {
+    db_api_audit_record($token['id'], $accountKey, 'sync', 'lease_held', $now);
+    return [409, ['ok' => false, 'error' => 'sync_in_progress']];
+  }
+  try {
+    $conn = null;
+    $shared = function () use (&$conn, $auth) {
+      if ($conn === null) {
+        $conn = api_imap_for_token($auth) ?: false;
+      }
+      return $conn ?: null;
+    };
+    $opts = [
+      'force' => $force,
+      'window' => SYNC_WINDOW,
+      'full_interval' => SYNC_FULL_INTERVAL_SECONDS,
+      'backfill' => SYNC_BACKFILL_BATCH,
+      'min_interval' => SYNC_MIN_INTERVAL_SECONDS,
+      // Prefetch only with the real body key sealed in the token. Without
+      // it the worker warms headers and counts; bodies stay a UI fetch.
+      'prefetch' => $auth['body_key'] !== null ? SYNC_BODY_PREFETCH : 0,
+      'body_key' => $auth['body_key'],
+    ];
+    $folderMap = api_folder_map($auth);
+    $folders = cached_folder_list($accountKey);
+    $inbox = sync_request($shared, $accountKey, 'INBOX', $opts);
+    $sent = MailImap::findSentFolderIn($folders, $folderMap);
+    $sentResult = null;
+    if ($sent !== null && $sent !== 'INBOX') {
+      $sentResult = sync_request($shared, $accountKey, $sent, $opts);
+    }
+    $swept = counts_sweep($shared, $accountKey, $folders, $folderMap, 'INBOX',
+      time(), COUNTS_SWEEP_INTERVAL_SECONDS);
+    // The render path no longer re-LISTs (cache-first UI), so the sync that
+    // already holds a connection refreshes a stale folder list here.
+    if ($conn && db_get_folder_list($accountKey, FOLDER_LIST_TTL_SECONDS) === null) {
+      $fresh = $conn->getFolders();
+      if ($fresh) {
+        db_set_folder_list($accountKey, $fresh);
+      }
+    }
+    if ($conn) {
+      $conn->disconnect();
+    }
+    $ok = $inbox['ok'] && ($sentResult === null || $sentResult['ok']);
+    $result = $ok ? 'ok' : 'mail_unavailable';
+    db_api_audit_record($token['id'], $accountKey, 'sync', $result, time());
+    $payload = [
+      'ok' => $ok,
+      'skipped' => $inbox['skipped'],
+      'changed' => $inbox['changed'],
+      'arrivals' => $inbox['arrivals'],
+      'unread' => $inbox['unread'],
+      'total' => $inbox['total'],
+      'last_sync_ts' => $inbox['last_sync_ts'],
+      'counts_swept' => $swept,
+    ];
+    if (!$ok) {
+      $payload['error'] = 'mail_unavailable';
+    }
+    return [$ok ? 200 : 502, $payload];
+  } finally {
+    db_api_sync_lease_release($accountKey, $owner);
+  }
+}
+
+// POST ?page=apiSync -- scope sync. The optional worker add-on: nothing
+// runs until the user points their own crontab/scheduler at this route (or
+// at the CLI worker below). Never on by default, no daemon.
+function handle_api_sync(): void
+{
+  $auth = api_route_auth('POST', 'sync');
+  api_rate_limit($auth, 'sync', 180);
+  $valid = api_sync_validate_payload(api_json_body(4096));
+  if (!$valid['ok']) {
+    api_json_out(400, ['ok' => false, 'error' => $valid['error']]);
+  }
+  [$status, $payload] = api_sync_run($auth, $valid['force']);
+  api_json_out($status, $payload);
+}
+
+// --- CLI worker ---
+// `php index.php worker [--token-env=NAME | --token-stdin] [--force]`
+// One sync pass, then exit. The token comes from an environment variable or
+// stdin, never argv (argv is world-readable in ps). Exit codes: 0 synced or
+// throttled, 2 usage, 3 auth, 4 lease/rate, 5 mail unavailable.
+function api_worker_parse_args(array $argv): array
+{
+  $out = ['ok' => false, 'error' => 'usage', 'token_env' => 'EMMMAIL_API_TOKEN',
+          'token_stdin' => false, 'force' => false];
+  foreach (array_slice($argv, 2) as $arg) {
+    if ($arg === '--force') {
+      $out['force'] = true;
+    } elseif ($arg === '--token-stdin') {
+      $out['token_stdin'] = true;
+    } elseif (preg_match('/^--token-env=([A-Za-z_][A-Za-z0-9_]*)$/', (string)$arg, $m)) {
+      $out['token_env'] = $m[1];
+    } else {
+      // Anything else -- above all a token pasted into argv -- is refused.
+      return $out;
+    }
+  }
+  $out['ok'] = true;
+  $out['error'] = null;
+  return $out;
+}
+
+function api_worker_main(array $argv): int
+{
+  $args = api_worker_parse_args($argv);
+  if (!$args['ok']) {
+    fwrite(STDERR, "Usage: php index.php worker [--token-env=NAME | --token-stdin] [--force]\n"
+      . "The token is read from the environment or stdin, never from argv.\n");
+    return 2;
+  }
+  $token = $args['token_stdin']
+    ? trim((string)stream_get_contents(STDIN))
+    : trim((string)(getenv($args['token_env']) ?: ''));
+  if ($token === '') {
+    fwrite(STDERR, "No token: set \${$args['token_env']} or pass --token-stdin.\n");
+    return 2;
+  }
+  $auth = api_token_authenticate('Bearer ' . $token, 'sync', time());
+  if (!$auth['ok']) {
+    echo json_encode(['ok' => false, 'error' => $auth['error']]) . "\n";
+    return 3;
+  }
+  if (db_api_attempt_count(null, 'sync', null, 3600, time(), (string)$auth['token']['id']) >= 180) {
+    echo json_encode(['ok' => false, 'error' => 'rate_limited']) . "\n";
+    return 4;
+  }
+  db_api_attempt_record('cli', 'sync', true, time(), (string)$auth['token']['id']);
+  [$status, $payload] = api_sync_run($auth, $args['force']);
+  echo json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+  return $status === 200 ? 0 : ($status === 409 ? 4 : 5);
+}
+
+// --- read / read:attachments (assistant API) ---
+
+// Validate apiRead query parameters against the token's read constraints.
+// Pure. A token in the query string is refused, never honoured: URLs land
+// in logs, the Authorization header does not. The folder is the real
+// mailbox name, decoded once by PHP like any query value -- the UI's
+// urlencode()/urldecode() pair is for its own links, and an API client
+// would otherwise have to double-encode a name holding + or %. apiOrganize
+// takes names the same way, from JSON.
+function api_read_params(array $get, array $constraints): array
+{
+  $fail = fn(string $error): array => ['ok' => false, 'error' => $error, 'params' => []];
+  foreach (array_keys($get) as $key) {
+    if (!in_array($key, ['page', 'action', 'folder', 'p', 'per_page', 'unread', 'q', 'live', 'uid', 'part'], true)) {
+      return $fail('invalid_params');
+    }
+  }
+  $action = (string)($get['action'] ?? '');
+  if (!in_array($action, ['folders', 'list', 'search', 'message', 'attachment'], true)) {
+    return $fail('invalid_params');
+  }
+  $live = ($get['live'] ?? '') === '1';
+  if ($live && empty($constraints['live'])) {
+    return $fail('live_not_allowed');
+  }
+  // Attachment bytes are never cached, so a download is always a live
+  // fetch: a cache-only token (live off) does not get one.
+  if ($action === 'attachment' && empty($constraints['live'])) {
+    return $fail('live_not_allowed');
+  }
+  $folder = isset($get['folder']) ? (string)$get['folder'] : 'INBOX';
+  if ($action !== 'folders') {
+    if (!imap_folder_name_is_safe($folder)) {
+      return $fail('invalid_params');
+    }
+    $match = api_folder_allowed($folder, $constraints['folders'] ?? []);
+    if ($match === null) {
+      return $fail('folder_not_allowed');
+    }
+    $folder = $match;
+  }
+  $page = max(1, (int)($get['p'] ?? 1));
+  $perPage = (int)($get['per_page'] ?? 20);
+  if ($perPage < 1 || $perPage > 100) {
+    return $fail('invalid_params');
+  }
+  $params = [
+    'action' => $action,
+    'folder' => $folder,
+    'page' => $page,
+    'per_page' => $perPage,
+    'unread' => ($get['unread'] ?? '') === '1',
+    'live' => $live,
+    'q' => trim((string)($get['q'] ?? '')),
+    'uid' => (int)($get['uid'] ?? 0),
+    'part' => (string)($get['part'] ?? ''),
+  ];
+  if ($action === 'search'
+    && ($params['q'] === '' || mb_strlen($params['q']) > 200
+        || preg_match('/[\x00-\x1F\x7F]/', $params['q']))) {
+    return $fail('invalid_params');
+  }
+  if (($action === 'message' || $action === 'attachment') && $params['uid'] < 1) {
+    return $fail('invalid_params');
+  }
+  if ($action === 'attachment' && !preg_match('/^\d+(\.\d+)*$/', $params['part'])) {
+    return $fail('invalid_params');
+  }
+  return ['ok' => true, 'error' => null, 'params' => $params];
+}
+
+// The assistant-facing message shape. Text body only: raw HTML is never
+// returned (has_html says one exists), attachment bytes never ride along
+// (metadata only; bytes need the read:attachments scope). Pure.
+function api_message_public(array $msg, bool $withBody): array
+{
+  $attachments = [];
+  foreach ($msg['attachments'] ?? [] as $att) {
+    $attachments[] = [
+      'filename' => (string)($att['filename'] ?? ''),
+      'part' => (string)($att['partNumber'] ?? $att['part'] ?? ''),
+      'size' => isset($att['size']) ? (int)$att['size'] : null,
+      'subtype' => (string)($att['subtype'] ?? ''),
+    ];
+  }
+  $out = [
+    'uid' => (int)($msg['uid'] ?? 0),
+    'subject' => (string)($msg['subject'] ?? ''),
+    'from' => (string)($msg['from'] ?? ''),
+    'from_address' => (string)($msg['from_address'] ?? ''),
+    'to' => (string)($msg['to'] ?? ''),
+    'cc' => (string)($msg['cc'] ?? ''),
+    'date' => (string)($msg['date'] ?? ''),
+    'timestamp' => (int)($msg['timestamp'] ?? 0),
+    'unread' => !empty($msg['unread']),
+    'has_html' => trim((string)($msg['body_html'] ?? '')) !== '',
+    'attachments' => $attachments,
+  ];
+  if ($withBody) {
+    $text = (string)($msg['body_text'] ?? '');
+    if (trim($text) === '' && trim((string)($msg['body_html'] ?? '')) !== '') {
+      // A cached copy may hold only the HTML part (prefetch/reader fetch).
+      // Derive readable text rather than answering an empty body; the raw
+      // HTML itself still never leaves through this API.
+      $text = trim(html_entity_decode(
+        strip_tags((string)$msg['body_html']), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+    $out['body_text'] = $text;
+  }
+  return $out;
+}
+
+// Header rows for the list/search shapes, from cache rows or live overviews
+// (both already carry the view keys). Pure.
+function api_headers_public(array $rows): array
+{
+  $out = [];
+  foreach ($rows as $r) {
+    $out[] = [
+      'uid' => (int)($r['uid'] ?? 0),
+      'subject' => (string)($r['subject'] ?? ''),
+      'from' => (string)($r['from'] ?? ''),
+      'from_address' => (string)($r['from_address'] ?? ''),
+      'to' => (string)($r['to'] ?? ''),
+      'timestamp' => (int)($r['timestamp'] ?? 0),
+      'size' => (int)($r['size'] ?? 0),
+      'unread' => !empty($r['unread']),
+      'flagged' => !empty($r['flagged']),
+      'has_attachment' => !empty($r['has_attachment']),
+    ];
+  }
+  return $out;
+}
+
+function api_freshness(string $accountKey, string $folder, string $source): array
+{
+  $state = db_get_folder_state($accountKey, $folder);
+  $lastSync = (int)($state['last_sync_ts'] ?? 0);
+  return [
+    'source' => $source,
+    'last_sync_ts' => $lastSync,
+    'stale' => $source !== 'live' && sync_is_stale($lastSync, time(), 300),
+  ];
+}
+
+// GET ?page=apiRead&action=folders|list|search|message|attachment
+// Cache-first with freshness metadata; live only when the token allows it
+// and the caller asks, labelled source=live. Reading never marks a message
+// read: cache hits and FT_PEEK fetches only.
+function handle_api_read(): void
+{
+  $action = (string)($_GET['action'] ?? '');
+  $scope = $action === 'attachment' ? 'read:attachments' : 'read';
+  $auth = api_route_auth('GET', $scope);
+  $token = $auth['token'];
+  $accountKey = (string)$token['account_key'];
+  $constraints = $token['constraints']['read'] ?? ['live' => false, 'folders' => []];
+  $valid = api_read_params($_GET, $constraints);
+  if (!$valid['ok']) {
+    api_json_out(400, ['ok' => false, 'error' => $valid['error']]);
+  }
+  api_rate_limit($auth, 'read', 600);
+  $p = $valid['params'];
+  $now = time();
+
+  if ($p['action'] === 'folders') {
+    $counts = db_get_folder_counts($accountKey);
+    $folders = [];
+    foreach (cached_folder_list($accountKey) as $f) {
+      $name = (string)$f['name'];
+      if (api_folder_allowed($name, $constraints['folders'] ?? []) === null) {
+        continue;
+      }
+      $state = db_get_folder_state($accountKey, $name);
+      $folders[] = [
+        'name' => $name,
+        'display_name' => (string)($f['displayName'] ?? $name),
+        'unread' => $counts[$name]['unseen'] ?? ($state['unseen'] ?? null),
+        'total' => $counts[$name]['total'] ?? ($state['total'] ?? null),
+        'last_sync_ts' => (int)($state['last_sync_ts'] ?? 0),
+      ];
+    }
+    db_api_audit_record($token['id'], $accountKey, 'read:folders', 'ok', $now);
+    api_json_out(200, ['ok' => true, 'source' => 'cache', 'folders' => $folders]);
+  }
+
+  $folder = $p['folder'];
+
+  if ($p['action'] === 'list') {
+    $source = 'cache';
+    if ($p['live']) {
+      $owner = 'token:' . $token['id'] . ':' . bin2hex(random_bytes(4));
+      if (db_api_sync_lease_acquire($accountKey, $owner, $now, 120)) {
+        try {
+          $result = sync_request(fn() => api_imap_for_token($auth), $accountKey, $folder, [
+            'force' => true, 'window' => SYNC_WINDOW,
+            'full_interval' => SYNC_FULL_INTERVAL_SECONDS,
+            'backfill' => SYNC_BACKFILL_BATCH, 'min_interval' => 0,
+            'prefetch' => $auth['body_key'] !== null ? SYNC_BODY_PREFETCH : 0,
+            'body_key' => $auth['body_key'],
+          ]);
+          $source = $result['ok'] ? 'live' : 'cache';
+        } finally {
+          db_api_sync_lease_release($accountKey, $owner);
+        }
+      }
+    }
+    if ($p['unread']) {
+      $pdo = db_open();
+      $rows = [];
+      $total = 0;
+      if ($pdo) {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM messages
+          WHERE user_email = ? AND folder = ? AND unread = 1');
+        $stmt->execute([$accountKey, $folder]);
+        $total = (int)$stmt->fetchColumn();
+        $stmt = $pdo->prepare('SELECT * FROM messages
+          WHERE user_email = ? AND folder = ? AND unread = 1
+          ORDER BY date_ts DESC, uid DESC LIMIT ? OFFSET ?');
+        $stmt->execute([$accountKey, $folder, $p['per_page'], ($p['page'] - 1) * $p['per_page']]);
+        $rows = array_map('_cache_hydrate', $stmt->fetchAll());
+      }
+    } else {
+      $rows = db_list_messages($accountKey, $folder, $p['page'], $p['per_page']);
+      $state = db_get_folder_state($accountKey, $folder);
+      $total = $state['total'] ?? db_count_messages($accountKey, $folder);
+    }
+    db_api_audit_record($token['id'], $accountKey, 'read:list', 'ok', $now);
+    api_json_out(200, [
+      'ok' => true, 'folder' => $folder,
+      'messages' => api_headers_public(cache_rows_to_view($rows)),
+      'total' => (int)$total, 'page' => $p['page'], 'per_page' => $p['per_page'],
+    ] + api_freshness($accountKey, $folder, $source));
+  }
+
+  if ($p['action'] === 'search') {
+    if ($p['live']) {
+      $imap = api_imap_for_token($auth);
+      if ($imap === null) {
+        api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+      }
+      $result = $imap->searchEmails($folder, $p['q'], $p['page'], $p['per_page']);
+      $imap->disconnect();
+      db_api_audit_record($token['id'], $accountKey, 'read:search', 'ok-live', $now);
+      api_json_out(200, [
+        'ok' => true, 'folder' => $folder, 'query' => $p['q'],
+        'messages' => api_headers_public($result['emails']),
+        'total' => (int)$result['total'], 'page' => $p['page'], 'per_page' => $p['per_page'],
+      ] + api_freshness($accountKey, $folder, 'live'));
+    }
+    $total = db_count_search_messages($accountKey, $folder, $p['q']);
+    $rows = db_search_messages($accountKey, $folder, $p['q'], $p['page'], $p['per_page']);
+    db_api_audit_record($token['id'], $accountKey, 'read:search', 'ok', $now);
+    api_json_out(200, [
+      'ok' => true, 'folder' => $folder, 'query' => $p['q'],
+      'messages' => api_headers_public(cache_rows_to_view($rows)),
+      'total' => $total, 'page' => $p['page'], 'per_page' => $p['per_page'],
+      // Cached headers cannot match body text never opened; say so, and let
+      // the caller decide whether a live search is worth it.
+      'live_search_available' => !empty($constraints['live']),
+    ] + api_freshness($accountKey, $folder, 'cache'));
+  }
+
+  if ($p['action'] === 'message') {
+    // Body-cache hit costs no connection. A miss needs live fetch, which is
+    // a constraint, not a default: without it the answer is a plain 404
+    // with the reason, never a silent connection.
+    $cached = body_cache_get($accountKey, $folder, $p['uid'], $auth['body_key']);
+    if ($cached !== null) {
+      db_api_audit_record($token['id'], $accountKey, 'read:message', 'ok', $now);
+      api_json_out(200, ['ok' => true, 'folder' => $folder,
+        'message' => api_message_public($cached, true)]
+        + api_freshness($accountKey, $folder, 'cache'));
+    }
+    if (empty($constraints['live'])) {
+      db_api_audit_record($token['id'], $accountKey, 'read:message', 'not_cached', $now);
+      api_json_out(404, ['ok' => false, 'error' => 'not_cached',
+        'detail' => 'Message body is not in the local cache (or this token holds no body key to open it) and this token does not allow live fetch.']);
+    }
+    $message = message_read_through(fn() => api_imap_for_token($auth),
+      $accountKey, $folder, $p['uid'], $auth['body_key'], true);
+    if ($message === null) {
+      db_api_audit_record($token['id'], $accountKey, 'read:message', 'not_found', $now);
+      api_json_out(404, ['ok' => false, 'error' => 'not_found']);
+    }
+    db_api_audit_record($token['id'], $accountKey, 'read:message', 'ok-live', $now);
+    api_json_out(200, ['ok' => true, 'folder' => $folder,
+      'message' => api_message_public($message, true)]
+      + api_freshness($accountKey, $folder, 'live'));
+  }
+
+  // attachment: separate scope, checked above, and live-only (refused in
+  // api_read_params() for a cache-only token). Bytes are base64 JSON so the
+  // route stays one shape; size-capped like every other attachment path.
+  $imap = api_imap_for_token($auth);
+  if ($imap === null || !$imap->selectFolder($folder)) {
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  $att = $imap->getAttachmentByUid($p['uid'], $p['part']);
+  $imap->disconnect();
+  if ($att === null) {
+    db_api_audit_record($token['id'], $accountKey, 'read:attachment', 'not_found', $now);
+    api_json_out(404, ['ok' => false, 'error' => 'not_found']);
+  }
+  if (strlen((string)$att['data']) > MAX_ATTACHMENT_SIZE) {
+    db_api_audit_record($token['id'], $accountKey, 'read:attachment', 'too_large', $now);
+    api_json_out(413, ['ok' => false, 'error' => 'attachment_too_large']);
+  }
+  db_api_audit_record($token['id'], $accountKey, 'read:attachment', 'ok', $now);
+  api_json_out(200, [
+    'ok' => true, 'folder' => $folder, 'uid' => $p['uid'],
+    'filename' => (string)$att['filename'],
+    'subtype' => (string)$att['subtype'],
+    'size' => strlen((string)$att['data']),
+    'content_base64' => base64_encode((string)$att['data']),
+  ]);
+}
+
+// --- organize / draft ---
+
+// Validate an organize payload. Pure. Mark and move only: delete, spam and
+// empty-folder are deliberately not API actions -- destructive filing stays
+// in the UI where the user sees what they are doing. Source and destination
+// both answer to the folder allowlist.
+function api_organize_validate_payload(array $data, array $constraints): array
+{
+  $fail = fn(string $error): array => ['ok' => false, 'error' => $error];
+  foreach (array_keys($data) as $key) {
+    if (!in_array($key, ['action', 'folder', 'uids', 'destination'], true)) {
+      return $fail('invalid_payload');
+    }
+  }
+  $action = (string)($data['action'] ?? '');
+  if (!in_array($action, ['mark_read', 'mark_unread', 'archive', 'move'], true)) {
+    return $fail('invalid_payload');
+  }
+  $folder = (string)($data['folder'] ?? '');
+  if (!imap_folder_name_is_safe($folder)) {
+    return $fail('invalid_payload');
+  }
+  $allowed = $constraints['folders'] ?? [];
+  $match = api_folder_allowed($folder, $allowed);
+  if ($match === null) {
+    return $fail('folder_not_allowed');
+  }
+  $folder = $match;
+  $uids = $data['uids'] ?? null;
+  if (!is_array($uids) || $uids === [] || count($uids) > 100) {
+    return $fail('invalid_payload');
+  }
+  $clean = [];
+  foreach ($uids as $uid) {
+    if (!is_int($uid) || $uid < 1) {
+      return $fail('invalid_payload');
+    }
+    $clean[$uid] = $uid;
+  }
+  $destination = isset($data['destination']) ? (string)$data['destination'] : null;
+  if ($action === 'move') {
+    if ($destination === null || !imap_folder_name_is_safe($destination)) {
+      return $fail('invalid_payload');
+    }
+    $destMatch = api_folder_allowed($destination, $allowed);
+    if ($destMatch === null) {
+      return $fail('folder_not_allowed');
+    }
+    $destination = $destMatch;
+  } elseif ($destination !== null) {
+    return $fail('invalid_payload');
+  }
+  return ['ok' => true, 'error' => null, 'action' => $action, 'folder' => $folder,
+          'uids' => array_values($clean), 'destination' => $destination];
+}
+
+// Whether organize may file into $destination. Pure. Moving to Trash is a
+// soft delete (Trash is purged, and deleting there is permanent) and moving
+// to Spam trains the filter: exactly the two actions this scope does not
+// have. Both the exact resolvers (the folder map, INBOX.Trash, [Gmail]/Spam)
+// and the substring classifiers refuse here -- unlike the empty-folder gate,
+// the safe error is refusing a folder merely named like Trash.
+function api_organize_destination_check(string $destination, ?array $folderMap): ?string
+{
+  if (MailImap::isExactTrashFolder($destination, $folderMap) || MailImap::isTrashFolder($destination)) {
+    return 'destination_is_trash';
+  }
+  if (MailImap::isExactJunkFolder($destination, $folderMap) || MailImap::isJunkFolder($destination)) {
+    return 'destination_is_spam';
+  }
+  return null;
+}
+
+// POST ?page=apiOrganize -- scope organize. Reuses the same batch IMAP +
+// cache functions as the UI handlers; the destination must already exist in
+// the cached folder list, so a typo cannot create or guess a folder.
+function handle_api_organize(): void
+{
+  $auth = api_route_auth('POST', 'organize');
+  $token = $auth['token'];
+  $accountKey = (string)$token['account_key'];
+  $constraints = $token['constraints']['organize'] ?? ['folders' => []];
+  $valid = api_organize_validate_payload(api_json_body(65536), $constraints);
+  if (!$valid['ok']) {
+    api_json_out(400, ['ok' => false, 'error' => $valid['error']]);
+  }
+  api_rate_limit($auth, 'organize', 300);
+  $now = time();
+  // A move into Trash or Spam is refused before any connection: the answer
+  // needs only the folder map, and a refusal must not depend on the server
+  // being up. An archive destination is only known after connecting, and is
+  // checked again below with the rest.
+  if ($valid['destination'] !== null) {
+    $refused = api_organize_destination_check($valid['destination'], api_folder_map($auth));
+    if ($refused !== null) {
+      db_api_audit_record($token['id'], $accountKey, 'organize:' . $valid['action'], $refused, $now);
+      api_json_out(403, ['ok' => false, 'error' => $refused]);
+    }
+  }
+  $imap = api_imap_for_token($auth);
+  if ($imap === null) {
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  $folder = $valid['folder'];
+  $uids = $valid['uids'];
+  $destination = $valid['destination'];
+  if ($valid['action'] === 'archive') {
+    $destination = $imap->findArchiveFolder();
+    if ($destination === null) {
+      $imap->disconnect();
+      api_json_out(409, ['ok' => false, 'error' => 'no_archive_folder']);
+    }
+  }
+  if ($destination !== null) {
+    $refused = api_organize_destination_check($destination, api_folder_map($auth));
+    if ($refused !== null) {
+      $imap->disconnect();
+      db_api_audit_record($token['id'], $accountKey, 'organize:' . $valid['action'], $refused, $now);
+      api_json_out(403, ['ok' => false, 'error' => $refused]);
+    }
+    $check = folder_move_check($folder, $destination, cached_folder_list($accountKey));
+    if ($check !== 'ok') {
+      $imap->disconnect();
+      api_json_out(400, ['ok' => false, 'error' => 'invalid_destination', 'detail' => $check]);
+    }
+  }
+  if (!$imap->selectFolder($folder)) {
+    $imap->disconnect();
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  $count = 0;
+  if ($valid['action'] === 'mark_read' || $valid['action'] === 'mark_unread') {
+    $read = $valid['action'] === 'mark_read';
+    $count = $imap->markManyAsRead($uids, $read);
+    foreach ($uids as $uid) {
+      cache_mark_read($accountKey, $folder, $uid, $read);
+    }
+  } else {
+    $count = $imap->moveManyToFolder($uids, (string)$destination);
+    if ($count > 0) {
+      foreach ($uids as $uid) {
+        cache_apply_move($accountKey, $folder, $uid, (string)$destination);
+      }
+    }
+  }
+  $imap->disconnect();
+  db_api_audit_record($token['id'], $accountKey, 'organize:' . $valid['action'],
+    $count > 0 ? 'ok' : 'no_change', $now);
+  api_json_out(200, [
+    'ok' => true, 'action' => $valid['action'], 'folder' => $folder,
+    'destination' => $destination, 'count' => $count,
+  ]);
+}
+
+// Validate a draft payload. Pure. From is fixed by the token; attachments
+// are not part of this scope yet and are refused, not ignored.
+function api_draft_validate_payload(array $data, array $constraints): array
+{
+  $fail = fn(string $error): array => ['ok' => false, 'error' => $error];
+  foreach (array_keys($data) as $key) {
+    if (!in_array($key, ['to', 'cc', 'bcc', 'subject', 'body', 'idempotency_key'], true)) {
+      return $fail('invalid_payload');
+    }
+  }
+  $to = is_string($data['to'] ?? null) ? trim($data['to']) : '';
+  $cc = is_string($data['cc'] ?? null) ? trim($data['cc']) : '';
+  $bcc = is_string($data['bcc'] ?? null) ? trim($data['bcc']) : '';
+  if ($to === '' || !compose_recipients($to, $cc, $bcc)['ok']) {
+    return $fail('invalid_payload');
+  }
+  $subject = $data['subject'] ?? null;
+  if (!is_string($subject) || trim($subject) === ''
+    || preg_match('/[\x00-\x1F\x7F]/', $subject) || mb_strlen(trim($subject)) > 200) {
+    return $fail('invalid_payload');
+  }
+  $body = $data['body'] ?? null;
+  if (!is_string($body) || strlen($body) > 262144 || strpos($body, "\0") !== false) {
+    return $fail('invalid_payload');
+  }
+  $key = $data['idempotency_key'] ?? null;
+  if (!is_string($key) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9._#\-]{2,63}$/', $key)) {
+    return $fail('invalid_payload');
+  }
+  return ['ok' => true, 'error' => null, 'to' => $to, 'cc' => $cc, 'bcc' => $bcc,
+          'subject' => trim($subject), 'body' => $body, 'idempotency_key' => $key];
+}
+
+// POST ?page=apiDraft -- scope draft. Appends a Markdown draft to Drafts;
+// the idempotency key is stamped and checked against Drafts first, so a
+// retried call does not stack duplicate drafts.
+function handle_api_draft(): void
+{
+  $auth = api_route_auth('POST', 'draft');
+  $token = $auth['token'];
+  $accountKey = (string)$token['account_key'];
+  $constraints = $token['constraints']['draft'] ?? [];
+  $valid = api_draft_validate_payload(api_json_body(524288), $constraints);
+  if (!$valid['ok']) {
+    api_json_out(400, ['ok' => false, 'error' => $valid['error']]);
+  }
+  api_rate_limit($auth, 'draft', 120);
+  $now = time();
+  $imap = api_imap_for_token($auth);
+  if ($imap === null) {
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  $drafts = $imap->findDraftsFolder();
+  if ($drafts === null) {
+    $imap->disconnect();
+    api_json_out(409, ['ok' => false, 'error' => 'no_drafts_folder']);
+  }
+  // Exact stamped-header match only: a bare TEXT hit would refuse a new
+  // draft because an older one merely mentions the key (see
+  // api_folder_has_idempotency_key()).
+  if ($imap->selectFolder($drafts) && api_folder_has_idempotency_key($imap, $valid['idempotency_key'])) {
+    $imap->disconnect();
+    db_api_audit_record($token['id'], $accountKey, 'draft', 'already_exists', $now);
+    api_json_out(409, ['ok' => false, 'error' => 'already_exists',
+      'idempotency_key' => $valid['idempotency_key']]);
+  }
+  $from = (string)($constraints['from'] ?? $token['account_email']);
+  $raw = smtp_build_raw_message(
+    $from, $valid['to'], $valid['subject'], md_email_html($valid['body']),
+    (string)($constraints['from_name'] ?? ''), [], $valid['cc'], '', '', '',
+    textBody: $valid['body']
+  );
+  $raw = smtp_raw_with_bcc($raw, $valid['bcc']);
+  $raw = api_raw_with_idempotency_key($raw, $valid['idempotency_key']);
+  $appended = $imap->appendToFolder($drafts, $raw, '\\Draft \\Seen');
+  $imap->disconnect();
+  if (!$appended) {
+    db_api_audit_record($token['id'], $accountKey, 'draft', 'append_failed', $now);
+    api_json_out(502, ['ok' => false, 'error' => 'mail_unavailable']);
+  }
+  cache_invalidate_folder($accountKey, $drafts);
+  db_api_audit_record($token['id'], $accountKey, 'draft', 'ok', $now);
+  api_json_out(200, ['ok' => true, 'folder' => $drafts,
+    'idempotency_key' => $valid['idempotency_key']]);
 }
 
 /**
@@ -8961,25 +9826,42 @@ function handle_sync(): void
   // folder, and INBOX is synced alongside it on the same connection, because
   // the title counter, the notification and the sidebar badge all read INBOX
   // while the user is looking at something else.
-  $inbox = sync_request($shared, $me, 'INBOX', $opts);
-  $r = $folder === 'INBOX' ? $inbox : sync_request($shared, $me, $folder, $opts);
-  // Keep Sent warm on the same connection so a reply you sent can join its
-  // Inbox conversation. Resolved from the cached list (no connection to LIST);
-  // a missing Sent is skipped, not fatal, and its own throttle applies.
+  //
+  // One reconciler per account: while a sync worker holds the lease, this
+  // poll answers from cache instead of reconciling alongside it (the worker
+  // is keeping the cache warm; the next poll picks its results up). The
+  // release is in a finally: a throw mid-sync must not block the worker
+  // until the lease ages out.
   $folders = cached_folder_list($me);
-  $sent = MailImap::findSentFolderIn($folders, $folderMap);
-  if ($sent !== null && $sent !== 'INBOX' && $sent !== $folder) {
-    sync_request($shared, $me, $sent, $opts);
-  }
+  $leaseOwner = 'ui:' . bin2hex(random_bytes(4));
+  $leaseHeld = db_api_sync_lease_acquire($me, $leaseOwner, time(), 120);
+  if ($leaseHeld) {
+    try {
+      $inbox = sync_request($shared, $me, 'INBOX', $opts);
+      $r = $folder === 'INBOX' ? $inbox : sync_request($shared, $me, $folder, $opts);
+      // Keep Sent warm on the same connection so a reply you sent can join its
+      // Inbox conversation. Resolved from the cached list (no connection to LIST);
+      // a missing Sent is skipped, not fatal, and its own throttle applies.
+      $sent = MailImap::findSentFolderIn($folders, $folderMap);
+      if ($sent !== null && $sent !== 'INBOX' && $sent !== $folder) {
+        sync_request($shared, $me, $sent, $opts);
+      }
 
-  counts_sweep($shared, $me, $folders, $folderMap, $folder, time(), COUNTS_SWEEP_INTERVAL_SECONDS);
-  // The render path serves the folder list from cache; refresh a stale one
-  // here, and only when the sync already opened a connection.
-  if ($conn && db_get_folder_list($me, FOLDER_LIST_TTL_SECONDS) === null) {
-    $fresh = $conn->getFolders();
-    if ($fresh) {
-      db_set_folder_list($me, $fresh);
+      counts_sweep($shared, $me, $folders, $folderMap, $folder, time(), COUNTS_SWEEP_INTERVAL_SECONDS);
+      // The render path serves the folder list from cache; refresh a stale one
+      // here, and only when the sync already opened a connection.
+      if ($conn && db_get_folder_list($me, FOLDER_LIST_TTL_SECONDS) === null) {
+        $fresh = $conn->getFolders();
+        if ($fresh) {
+          db_set_folder_list($me, $fresh);
+        }
+      }
+    } finally {
+      db_api_sync_lease_release($me, $leaseOwner);
     }
+  } else {
+    $inbox = sync_skipped_result(db_get_folder_state($me, 'INBOX'));
+    $r = $folder === 'INBOX' ? $inbox : sync_skipped_result(db_get_folder_state($me, $folder));
   }
   // urlencoded name (the sidebar's data-folder) => count, badged folders only.
   $counts = db_get_folder_counts($me);
@@ -9002,7 +9884,11 @@ function handle_sync(): void
     'unread'   => $r['unread'],
     'total'    => $r['total'],
     'counts'   => (object)$badges,
-    'synced'   => relative_time((int)$r['last_sync_ts'], time()),
+    // A forced check the worker's lease skipped says so: the chip would
+    // otherwise show the old time, as if the click did nothing.
+    'synced'   => (!$leaseHeld && $force)
+      ? 'Syncing in background'
+      : relative_time((int)$r['last_sync_ts'], time()),
     'error'    => $r['error'],
   ]);
 }
@@ -9145,6 +10031,10 @@ function handle_settings(): void
         'send_to_allowlist' => $_POST['send_to_allowlist'] ?? '',
         'send_daily_limit' => $_POST['send_daily_limit'] ?? 5,
         'send_max_attachment_mb' => $_POST['send_max_attachment_mb'] ?? 5,
+        'read_live' => !empty($_POST['read_live']),
+        'read_folders' => $_POST['read_folders'] ?? '',
+        'sync_allow_force' => !empty($_POST['sync_allow_force']),
+        'include_body_key' => !empty($_POST['include_body_key']),
       ], [
         'account_email' => (string)current_email(),
         'identities' => array_column($identities, 'address'),
@@ -9192,6 +10082,14 @@ function handle_settings(): void
         }
       }
       $gen = api_token_generate();
+      $bodyKeyCipher = null;
+      if ($valid['include_body_key']) {
+        $bodyKey = body_cache_key();
+        if ($bodyKey !== null) {
+          $bodyKeyCipher = api_token_seal($gen['secret'], $gen['id'],
+            ['body_key' => base64_encode($bodyKey)]);
+        }
+      }
       $created = db_api_token_create([
         'id' => $gen['id'],
         'secret_hash' => api_token_secret_hash($gen['secret']),
@@ -9207,6 +10105,7 @@ function handle_settings(): void
           'password' => $password,
           'account_key' => $me,
         ]),
+        'body_key_cipher' => $bodyKeyCipher,
         'created_at' => $now,
         'expires_at' => $valid['expires_at'],
       ]);
@@ -15128,13 +16027,14 @@ function view_api_tokens_card(array $d): string
   $csrf = h($d['csrf'] ?? '');
   $h = '<div class="card cache-card api-tokens-card">'
     . '<h2 class="settings-sub">API tokens</h2>'
-    . '<div class="settings-note">Tokens let an external tool act on this mailbox without a '
-    . 'browser session, like API tokens in Tasssks. '
+    . '<div class="settings-note">Tokens let an external tool, a sync worker or an assistant '
+    . 'act on this mailbox without a browser session, like API tokens in Tasssks. '
     . 'Create <strong>one token per scope</strong>, give it the shortest expiry that works, '
     . 'and prefer a separate, service-limited provider identity over your main password: '
     . 'the token together with this server\'s database can decrypt the credential it seals, '
     . 'so either half alone must be useless. A token is <strong>shown only once</strong>, '
-    . 'at creation; the server keeps only its hash.</div>';
+    . 'at creation; the server keeps only its hash. The <code>read</code> scope is mailbox-content '
+    . 'access -- treat it like the password itself.</div>';
 
   if (!empty($d['new_api_token'])) {
     $h .= '<div class="form-group"><label>Your new token -- copy it now, it is shown only once</label>'
@@ -15171,6 +16071,11 @@ function view_api_tokens_card(array $d): string
 
   $scopeOptions = [
     'send:invoice' => 'Send invoice (one fixed From, allowlisted recipients, PDF only)',
+    'sync' => 'Sync worker (keeps the cache warm; counts only, no content)',
+    'read' => 'Read (assistant: folders, list, search, message text)',
+    'read:attachments' => 'Download attachments (needs Read and live fetch)',
+    'organize' => 'Organize (mark read/unread, archive, move -- never delete, never to Trash or Spam)',
+    'draft' => 'Draft (append a draft; never sends)',
   ];
   $h .= '<form method="POST" action="?page=settings">'
     . '<input type="hidden" name="csrf_token" value="' . $csrf . '">'
@@ -15217,12 +16122,32 @@ function view_api_tokens_card(array $d): string
     . '<input type="number" name="send_daily_limit" min="1" max="50" value="5"></div>'
     . '<div class="form-group"><label>Send: attachment cap (MiB)</label>'
     . '<input type="number" name="send_max_attachment_mb" min="1" max="10" value="5"></div>'
+    . '<div class="form-group"><label>Read/organize: folder allowlist (one per line, blank = all)</label>'
+    . '<textarea name="read_folders" rows="2" placeholder="INBOX"></textarea></div>'
+    . '<label class="settings-note" style="display:block">'
+    . '<input type="checkbox" name="read_live" value="1"> '
+    . 'Read may fetch live from the server (refresh, full-text search, uncached bodies, '
+    . 'attachment downloads). Off = cache only, with freshness reported.</label>'
+    . '<label class="settings-note" style="display:block">'
+    . '<input type="checkbox" name="sync_allow_force" value="1"> '
+    . 'Sync worker may force past the sync throttle.</label>'
+    . '<label class="settings-note" style="display:block">'
+    . '<input type="checkbox" name="include_body_key" value="1"> '
+    . 'Seal the body-cache key in this token (sync prefetch / cached-body reads; without it '
+    . 'a read token cannot open cached bodies). Only with an identity you trust like the account itself.</label>'
     . '<div class="form-group"><label>Current password (required to create a token)</label>'
     . '<input type="password" name="current_password" autocomplete="current-password" required></div>'
     . '<div class="form-actions"><button class="btn btn-primary" type="submit">Create token</button></div>'
     . '</form>'
     . '<div class="settings-note">Keep a token in the caller\'s secret store and send it in the '
     . '<code>Authorization: Bearer</code> header -- never in a URL.</div>'
+    . '<div class="settings-note">Worker example (optional add-on, your crontab, token in a '
+    . '0600 file -- never in the URL):<br>'
+    . '<code>*/5 * * * * EMMMAIL_API_TOKEN=$(cat ~/.emmmail-sync-token) php /path/to/index.php worker</code><br>'
+    . 'or <code>curl -X POST -H "Authorization: Bearer $(cat ~/.emmmail-sync-token)" '
+    . '"https://your-host/?page=apiSync"</code>. '
+    . 'A token file on the same host as the database weakens the separation; '
+    . 'an external scheduler holding the token is stronger.</div>'
     . '</div>';
   return $h;
 }
@@ -15373,6 +16298,12 @@ function view_settings(array $d): string
 // [10] Router/bootstrap ------------------------------------------------------
 if (defined('EMMMAIL_TESTING')) return; // tests require this file only
 
+// Optional worker add-on: one sync pass from the CLI, then exit. Guarded to
+// the CLI SAPI; the web router below never reaches it.
+if ($isWorkerCli) {
+  exit(api_worker_main($argv));
+}
+
 // Expose the CSRF token to the page for inline forms/JS. The token API is
 // Bearer-authenticated and session-free, so it mints no CSRF token.
 if (!in_array($_GET['page'] ?? '', api_routes(), true)) {
@@ -15482,6 +16413,18 @@ switch ($page) {
     break;
   case 'apiSend':
     handle_api_send();
+    break;
+  case 'apiSync':
+    handle_api_sync();
+    break;
+  case 'apiRead':
+    handle_api_read();
+    break;
+  case 'apiOrganize':
+    handle_api_organize();
+    break;
+  case 'apiDraft':
+    handle_api_draft();
     break;
   default:
     http_response_code(404);

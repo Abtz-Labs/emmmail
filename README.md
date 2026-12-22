@@ -26,10 +26,11 @@ That's the whole stack.
 - Inbox sorted by received time (newest first)
 - Folders ordered sensibly: Inbox, Drafts, Sent, Spam, Archive | Trash | others
 - Compose, send (SMTP), reply, reply all, and forward, with attachments
-- Scoped API tokens (Settings → API tokens): an expiring `send:invoice` token
-  sends one fixed-From message with a PDF to an allowlisted recipient, with
-  idempotency keys. The server stores no usable credential: each token seals
-  its identity password under a key derived from the token itself
+- Scoped API tokens (Settings → API tokens): one expiring token per scope —
+  send an invoice (fixed From, recipient allowlist, PDF only, idempotency
+  keys), run an optional sync worker from your own crontab, or let an
+  assistant read/organize/draft. The server stores no usable credential: each
+  token seals its identity password under a key derived from the token itself
 - Markdown composer that formats as you type (see [Composer](#composer)); the
   recipient gets HTML, and the Markdown source is the plain-text part
 - Cc and Bcc (Bcc travels in the SMTP envelope only; it is recorded solely on
@@ -496,6 +497,89 @@ matching HTTP statuses and no internal detail. SMTP success with a failed Sent
 append still answers 200 with `filed_in_sent: false`: never retry a delivered
 message. Contacts are not recorded for API sends.
 
+#### Other scopes
+
+Create **one token per scope**; a token holds several only if you tick
+several. Constraints are set at creation, not per request.
+
+| Scope | Route | What it can do |
+|-------|-------|----------------|
+| `send:invoice` | `POST ?page=apiSend` | See above |
+| `sync` | `POST ?page=apiSync` | One worker sync pass (INBOX + Sent + counts); answers counts/status only, never content |
+| `read` | `GET ?page=apiRead&action=folders\|list\|search\|message` | Assistant read: cache-first, freshness reported, text bodies only |
+| `read:attachments` | `GET ?page=apiRead&action=attachment` | Download one attachment (base64 JSON); needs `read` and live fetch |
+| `organize` | `POST ?page=apiOrganize` | Mark read/unread, archive, move to an existing folder — never delete, never into Trash or Spam |
+| `draft` | `POST ?page=apiDraft` | Append a Markdown draft to Drafts; never sends |
+
+Read and organize share an optional **folder allowlist** (blank = every
+folder), matched case-insensitively: the source folder, and a `move`
+destination, must be on it (`archive` always files into the account's
+Archive). Read can be **live** or **cache-only**. Optionally a token can seal
+the **body-cache key** (the same shape and the same warning as the
+credential; only for an identity you trust like the account itself): the
+worker then prefetches bodies, and read can open cached bodies. The sync and
+assistant routes are rate-limited per token per hour.
+
+##### sync worker (optional add-on)
+
+There is no daemon and nothing runs by default. If you want the cache kept
+warm so the UI opens instantly, activate the worker yourself with crontab —
+either the CLI entry (token from the environment or stdin, never argv) or a
+`curl` to `?page=apiSync` with the token in the header from a 0600 file:
+
+```cron
+# CLI worker, token in a 0600 file
+*/5 * * * * EMMMAIL_API_TOKEN=$(cat ~/.emmmail-sync-token) php /path/to/index.php worker
+# or HTTP, same idea
+*/5 * * * * curl -fsS -X POST -H "Authorization: Bearer $(cat ~/.emmmail-sync-token)" 'https://webmail.example.com/?page=apiSync' -H 'Content-Type: application/json' -d '{}'
+```
+
+`php index.php worker [--token-env=NAME | --token-stdin] [--force]` exits `0`
+when synced or throttled, `2` on usage errors, `3` on auth failure, `4` when
+another sync holds the lease or the rate limit trips, `5` when the mail
+server is unreachable, and prints one JSON line of counts. `--force` (and
+`{"force":true}` over HTTP) passes the sync throttle only if the token allows
+it. A per-account lease stops the worker and the UI poll reconciling at the
+same time; whichever loses answers from cache, and a "Check for new mail"
+click that loses says "Syncing in background".
+
+Same-host caveat: a token file beside the database weakens the separation —
+one host compromise yields both halves. An external scheduler holding the
+token and calling `apiSync` over HTTPS is stronger.
+
+##### read / organize / draft (assistant API)
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=list&folder=INBOX&p=1&per_page=20&unread=1'
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=search&folder=INBOX&q=invoice'
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://webmail.example.com/?page=apiRead&action=message&folder=INBOX&uid=123'
+```
+
+`folder` is the real mailbox name, URL-encoded once like any query value
+(`Clients%2BPartners` for `Clients+Partners`) — not the UI's double-encoded
+form. List and search answer from cache with `source`, `last_sync_ts` and
+`stale` metadata. Live refresh (`live=1`), live full-text search, fetching an
+uncached body and attachment downloads happen only when the token was created
+with live access, and the response then says `source: "live"`. A token
+without the sealed body key cannot open cached bodies (they are encrypted),
+so for a cache-only token without it, `message` answers `404 not_cached`.
+Message bodies return as text (`has_html` reports an HTML part; raw HTML is
+never returned) plus attachment metadata; reading never marks a message read.
+
+`organize` takes `{"action":"mark_read|mark_unread|archive|move","folder":"INBOX",
+"uids":[1,2],"destination":"Clients"}` (destination only for `move`; it must
+already exist and be on the allowlist, and Trash or Spam answer
+`403 destination_is_trash` / `destination_is_spam`). The returned `count` is
+messages acted on — for mark actions the underlying batch store does not
+report per-message failure. `draft` takes
+`{"to":"…","subject":"…","body":"<markdown>","idempotency_key":"…"}` and
+appends to Drafts; a draft whose stamped key matches exactly answers
+`409 already_exists`, so retries do not stack duplicates. Unknown fields are
+refused everywhere.
+
 ### Per-account settings
 
 Each account configures its own copy of these (Settings page, stored per user):
@@ -567,16 +651,16 @@ Routing is `index.php?page=<page>`:
   content hash `v=`; no login)
 - `search`, `settings`, `contacts` (JSON autocomplete), `trustSender`
 - `saveOnboarding` (JSON; first-access folder-map onboarding save)
-- `apiSend` (JSON; POST + `Authorization: Bearer` token with the
-  `send:invoice` scope; no session, no CSRF — see
-  [API tokens and the send API](#api-tokens-and-the-send-api))
+- `apiSend`, `apiSync`, `apiOrganize`, `apiDraft` (JSON, POST) and `apiRead`
+  (JSON, GET): `Authorization: Bearer` token with the route's scope; no
+  session, no CSRF — see [API tokens and the send API](#api-tokens-and-the-send-api)
 - `sync` (JSON; background header sync, called by the client every minute, when
   the tab becomes visible, and when the sync chip is clicked. A full flag
   reconcile runs at most every five minutes; the rest is one `STATUS`)
 
 ## Database
 
-`emmmail.sqlite` holds thirteen tables. The schema is versioned with SQLite's
+`emmmail.sqlite` holds fourteen tables. The schema is versioned with SQLite's
 `PRAGMA user_version` and migrated forward automatically on first open; there is
 no down path.
 
@@ -595,11 +679,14 @@ no down path.
   background sync re-reads it every 15 minutes, on a connection it already opened.
 - `folder_counts` — the sidebar counters (unseen and total per folder)
 - `api_tokens` — scoped API tokens: secret hash, scopes, constraints, and the
-  mail credential encrypted under a key derived from the token itself
+  mail credential (and, if chosen, the body-cache key) encrypted under a key
+  derived from the token itself
 - `api_send_log` — send idempotency ledger, one row per account + key
   (`claimed`/`sent`/`failed`/`unknown`)
-- `api_attempts` — API throttle bookkeeping (auth failures, daily send cap)
+- `api_attempts` — API throttle bookkeeping (auth failures, daily send cap,
+  per-token hourly caps)
 - `api_audit_log` — token/action/result audit; no column can hold content
+- `api_sync_leases` — one reconciler per account (UI poll vs worker)
 
 Headers are cached on disk so that list views render without contacting the
 server, and opening a message stores a short plain-text snippet to make local
@@ -682,7 +769,8 @@ suite skips gracefully when no credentials are provided.
   re-auth and shown once; the server stores only each token's hash and its
   credential encrypted under a key derived from the token secret, so the
   database alone decrypts nothing. Token + database together do — use a
-  service-limited provider identity per token
+  service-limited provider identity per token. The `read` scope is
+  mailbox-content access
 - SMTP message-building sanitizes/encodes headers against CRLF and header
   injection
 - Sensitive secrets are never echoed back after login
